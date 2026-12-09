@@ -2,12 +2,14 @@ package dev.modzuozhi.core.dimthread;
 
 import com.mojang.logging.LogUtils;
 import dev.modzuozhi.ModZuozhi;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.util.Unit;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 
 import java.util.UUID;
@@ -85,9 +87,10 @@ public final class ChunkPrefetcher {
             STATES.clear();
         }
 
-        // 首次记录位置快照，不产生方向估计
-        if (!state.initialized) {
-            state.init(player, level.getGameTime());
+        ResourceKey<Level> dimension = level.dimension();
+        // 首次记录位置快照或切换维度时重置追踪，避免跨维度产生错误方向估计
+        if (!state.initialized || state.lastDimension != dimension) {
+            state.init(player, dimension, level.getGameTime());
             return;
         }
 
@@ -133,10 +136,10 @@ public final class ChunkPrefetcher {
                 prefetched++;
             }
         }
-        if (state.firstLog || gameTime - state.lastLogGameTime >= 20) {
+        if (LOGGER.isDebugEnabled() && (state.firstLog || gameTime - state.lastLogGameTime >= 20)) {
             state.firstLog = false;
             state.lastLogGameTime = gameTime;
-            LOGGER.info("[ChunkPrefetcher] 玩家 {} 方向 ({},{}), view={}, sim={}, 预取区间 [{}~{}], 投递 {} 个ticket",
+            LOGGER.debug("[ChunkPrefetcher] 玩家 {} 方向 ({},{}), view={}, sim={}, 预取区间 [{}~{}], 投递 {} 个ticket",
                     player.getGameProfile().getName(), dirX, dirZ, viewDist, simDist, from, to, prefetched);
         }
     }
@@ -152,6 +155,7 @@ public final class ChunkPrefetcher {
 
     private static final class State {
         boolean initialized;
+        ResourceKey<Level> lastDimension;
         double lastX;
         double lastZ;
         int lastChunkX;
@@ -160,8 +164,9 @@ public final class ChunkPrefetcher {
         long lastLogGameTime;
         boolean firstLog;
 
-        void init(ServerPlayer player, long gameTime) {
+        void init(ServerPlayer player, ResourceKey<Level> dimension, long gameTime) {
             this.initialized = true;
+            this.lastDimension = dimension;
             this.lastX = player.getX();
             this.lastZ = player.getZ();
             ChunkPos c = player.chunkPosition();

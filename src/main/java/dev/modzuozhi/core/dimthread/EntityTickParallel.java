@@ -6,9 +6,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
@@ -74,7 +73,7 @@ public final class EntityTickParallel {
      * 执行 {@code /dimensionalripper fine on} 触发）。用本栈把 lock 时的决定记录下来，unlock 严格按
      * 记录配对（支持嵌套，LIFO），无论 {@code isLockDisabled()} 是否翻转都保持一致。
      */
-    private static final ThreadLocal<Deque<Boolean>> LOCK_STACK = ThreadLocal.withInitial(ArrayDeque::new);
+    private static final ThreadLocal<LockStack> LOCK_STACK = ThreadLocal.withInitial(LockStack::new);
 
     static {
         for (int i = 0; i < STRIPE_COUNT; i++) {
@@ -128,12 +127,51 @@ public final class EntityTickParallel {
 
     /** 弹出本线程最近一次 lock 的配对决定（LIFO）；栈空视为未加锁（防御）。 */
     private static boolean popLocked() {
-        Deque<Boolean> stack = LOCK_STACK.get();
-        Boolean locked = stack.pollFirst();
-        if (stack.isEmpty()) {
-            LOCK_STACK.remove();
+        return LOCK_STACK.get().pop();
+    }
+
+    /**
+     * 每线程复用的原始位图栈：前 64 层零分配（仅位运算），超过 64 层再按需扩容到 {@code boolean[]}。
+     * 避免原 {@code ArrayDeque} 在空栈时反复 {@code ThreadLocal.remove()} 带来的高频 GC 分配开销。
+     */
+    private static final class LockStack {
+        private long bits;
+        private int depth;
+        private boolean[] overflow;
+
+        void push(boolean locked) {
+            int d = this.depth;
+            if (d < 64) {
+                long mask = 1L << d;
+                if (locked) {
+                    this.bits |= mask;
+                } else {
+                    this.bits &= ~mask;
+                }
+            } else {
+                int idx = d - 64;
+                if (this.overflow == null) {
+                    this.overflow = new boolean[16];
+                } else if (idx >= this.overflow.length) {
+                    this.overflow = Arrays.copyOf(this.overflow, this.overflow.length << 1);
+                }
+                this.overflow[idx] = locked;
+            }
+            this.depth = d + 1;
         }
-        return Boolean.TRUE.equals(locked);
+
+        boolean pop() {
+            int d = this.depth;
+            if (d <= 0) {
+                return false;
+            }
+            d--;
+            this.depth = d;
+            if (d < 64) {
+                return (this.bits & (1L << d)) != 0L;
+            }
+            return this.overflow[d - 64];
+        }
     }
 
     /**
