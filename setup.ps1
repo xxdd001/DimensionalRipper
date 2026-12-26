@@ -4,7 +4,7 @@
 $ErrorActionPreference = "Stop"
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $wrapperJar = Join-Path $projectDir "gradle\wrapper\gradle-wrapper.jar"
-$wrapperUrl = "https://raw.githubusercontent.com/gradle/gradle/v8.8.0/gradle/wrapper/gradle-wrapper.jar"
+$wrapperUrl = "https://raw.githubusercontent.com/gradle/gradle/v8.10.0/gradle/wrapper/gradle-wrapper.jar"
 
 # 如果 wrapper jar 不存在则下载
 if (-not (Test-Path $wrapperJar)) {
@@ -16,10 +16,10 @@ if (-not (Test-Path $wrapperJar)) {
         Write-Host "Failed to download wrapper jar from GitHub, trying local Gradle installations ..." -ForegroundColor Yellow
         $found = $false
         $localPaths = @(
-            "C:\Program Files\Gradle\gradle-8.8\lib\plugins\gradle-wrapper-8.8.jar",
-            "C:\ProgramData\chocolatey\lib\gradle\tools\gradle-8.8\lib\plugins\gradle-wrapper-8.8.jar",
-            "$env:USERPROFILE\.gradle\wrapper\dists\gradle-8.8-bin\*\gradle-8.8\lib\plugins\gradle-wrapper-8.8.jar",
-            "$env:USERPROFILE\scoop\apps\gradle\8.8\lib\plugins\gradle-wrapper-8.8.jar"
+            "C:\Program Files\Gradle\gradle-8.10\lib\plugins\gradle-wrapper-8.10.jar",
+            "C:\ProgramData\chocolatey\lib\gradle\tools\gradle-8.10\lib\plugins\gradle-wrapper-8.10.jar",
+            "$env:USERPROFILE\.gradle\wrapper\dists\gradle-8.10-bin\*\gradle-8.10\lib\plugins\gradle-wrapper-8.10.jar",
+            "$env:USERPROFILE\scoop\apps\gradle\8.10\lib\plugins\gradle-wrapper-8.10.jar"
         )
         foreach ($p in $localPaths) {
             $matches = Get-Item -Path $p -ErrorAction SilentlyContinue
@@ -32,11 +32,11 @@ if (-not (Test-Path $wrapperJar)) {
         }
         if (-not $found) {
             Write-Host "Local copy not found, trying services.gradle.org ..." -ForegroundColor Yellow
-            $wrapperUrl = "https://services.gradle.org/distributions/gradle-8.8-bin.zip"
-            $zip = Join-Path $env:TEMP "gradle-8.8-bin.zip"
+            $wrapperUrl = "https://services.gradle.org/distributions/gradle-8.10-bin.zip"
+            $zip = Join-Path $env:TEMP "gradle-8.10-bin.zip"
             Invoke-WebRequest -Uri $wrapperUrl -OutFile $zip -UseBasicParsing
-            Expand-Archive -Path $zip -DestinationPath (Join-Path $env:TEMP "gradle-8.8") -Force
-            $srcJar = Join-Path $env:TEMP "gradle-8.8\gradle-8.8\lib\plugins\gradle-wrapper-8.8.jar"
+            Expand-Archive -Path $zip -DestinationPath (Join-Path $env:TEMP "gradle-8.10") -Force
+            $srcJar = Join-Path $env:TEMP "gradle-8.10\gradle-8.10\lib\plugins\gradle-wrapper-8.10.jar"
             if (Test-Path $srcJar) {
                 Copy-Item -Path $srcJar -Destination $wrapperJar -Force
             } else {

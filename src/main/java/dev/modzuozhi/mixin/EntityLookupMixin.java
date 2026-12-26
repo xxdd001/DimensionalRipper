@@ -4,7 +4,9 @@ import dev.modzuozhi.core.collection.Int2ObjectConcurrentHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntityLookup;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.Map;
@@ -31,8 +33,12 @@ import java.util.concurrent.ConcurrentHashMap;
 public abstract class EntityLookupMixin<T extends EntityAccess> {
 
     @Shadow
+    @Final
+    @Mutable
     private final Int2ObjectMap<T> byId = new Int2ObjectConcurrentHashMap<>();
 
     @Shadow
+    @Final
+    @Mutable
     private final Map<UUID, T> byUuid = new ConcurrentHashMap<>();
 }

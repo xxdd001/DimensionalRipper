@@ -6,12 +6,15 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 每服务器激活状态与线程池管理（dimthreads 模型）。
@@ -40,8 +43,38 @@ public class ServerManager {
     private final Map<ServerLevel, LevelTickLoop> loops = new ConcurrentHashMap<>();
     /** 承载所有维度 loop 自排程的调度池（{@code schedule(task, nspt)} 需要 Scheduled 能力）。 */
     private volatile ScheduledThreadPoolExecutor masterPool;
-    /** 玩家连接当前所属维度（key 为 Connection，value 为维度），供跨维度/登录时幂等迁移连接。 */
-    private final Map<Connection, ServerLevel> connectionRoutes = new ConcurrentHashMap<>();
+    /**
+     * 玩家连接路由与逐连接处理锁。
+     * <p>
+     * {@link ConnectionRoute#gate} 保证同一连接不会被旧维度 loop（快照残留）与新维度 loop 同时
+     * tick / 发送区块包，也供主线程跨维度传送时与连接 tick 互斥，避免并发序列化同一区块
+     * （PalettedContainer 多线程访问崩溃）与重复发包。
+     */
+    private final Map<Connection, ConnectionRoute> connectionRoutes = new ConcurrentHashMap<>();
+    /**
+     * 主线程正在执行可能同步等待目标维度区块 Future 的操作（跨维度传送/传送队列 flush）。
+     * 降级回退若在此期间 kill 维度 loop，目标区块任务将无人驱动 → 主线程永久卡死；
+     * 故 FaultGuard 会推迟真正的关闭，等主线程等待结束后再执行。
+     */
+    private final AtomicInteger mainThreadChunkWaits = new AtomicInteger();
+
+    /** 单个连接的归属维度与处理锁。{@link #level} 为 null 表示尚未路由或已下线。 */
+    public static final class ConnectionRoute {
+        public final ReentrantLock gate = new ReentrantLock();
+        public volatile ServerLevel level;
+    }
+
+    public void beginMainThreadChunkWait() {
+        this.mainThreadChunkWaits.incrementAndGet();
+    }
+
+    public void endMainThreadChunkWait() {
+        this.mainThreadChunkWaits.decrementAndGet();
+    }
+
+    public boolean isMainThreadChunkWait() {
+        return this.mainThreadChunkWaits.get() > 0;
+    }
 
     public boolean isActive(MinecraftServer server) {
         // 每次调用都叠加全局开关，保证 /dimensionalripper off 立即退回原版
@@ -166,8 +199,18 @@ public class ServerManager {
      * 主线程（reconcile）与 loop 线程并发调用。
      */
     public void routeConnection(Connection connection, ServerLevel level) {
-        ServerLevel old = this.connectionRoutes.put(connection, level);
-        if (old != level) {
+        ConnectionRoute route = this.connectionRoutes.computeIfAbsent(connection, c -> new ConnectionRoute());
+        if (route.level == level) {
+            return; // 稳态无锁快速路径
+        }
+        route.gate.lock();
+        try {
+            ServerLevel old = route.level;
+            if (old == level) {
+                return;
+            }
+            // 先切换归属，再增删 loop 集合；旧 loop 即使持有迭代快照，也会在锁内检查归属后跳过
+            route.level = level;
             if (old != null) {
                 LevelTickLoop oldLoop = this.loops.get(old);
                 if (oldLoop != null) {
@@ -175,18 +218,41 @@ public class ServerManager {
                 }
             }
             this.getLoop(level).addConnection(connection);
+        } finally {
+            route.gate.unlock();
         }
+    }
+
+    /** 获取连接路由（未创建/已下线返回 null）；供维度 loop 在持锁前读取。 */
+    public ConnectionRoute getConnectionRoute(Connection connection) {
+        return this.connectionRoutes.get(connection);
+    }
+
+    /** 获取或创建连接路由（主线程跨维度传送时先拿锁，阻止旧 loop 并发 tick 该连接）。 */
+    public ConnectionRoute getOrCreateConnectionRoute(Connection connection) {
+        return this.connectionRoutes.computeIfAbsent(connection, c -> new ConnectionRoute());
     }
 
     /** 玩家下线时彻底移除连接路由（幂等；loop 也会在 {@code tickConnections} 自清理断开连接）。 */
     public void unrouteConnection(Connection connection) {
-        ServerLevel old = this.connectionRoutes.remove(connection);
-        if (old != null) {
-            LevelTickLoop loop = this.loops.get(old);
-            if (loop != null) {
-                loop.removeConnection(connection);
-            }
+        ConnectionRoute route = this.connectionRoutes.get(connection);
+        if (route == null) {
+            return;
         }
+        route.gate.lock();
+        try {
+            ServerLevel old = route.level;
+            route.level = null;
+            if (old != null) {
+                LevelTickLoop loop = this.loops.get(old);
+                if (loop != null) {
+                    loop.removeConnection(connection);
+                }
+            }
+        } finally {
+            route.gate.unlock();
+        }
+        this.connectionRoutes.remove(connection, route);
     }
 
     /**
@@ -201,7 +267,10 @@ public class ServerManager {
         // 原列表可能被并发修改 → 遍历报 ConcurrentModificationException。拷贝后迭代安全。
         for (ServerPlayer player : new java.util.ArrayList<>(server.getPlayerList().getPlayers())) {
             if (player.connection != null) {
-                routeConnection(player.connection.getConnection(), player.serverLevel());
+                Connection connection = player.connection.getConnection();
+                if (connection != null) {
+                    routeConnection(connection, player.serverLevel());
+                }
             }
         }
     }
@@ -219,7 +288,7 @@ public class ServerManager {
      */
     public void setPaused(boolean paused) {
         if (paused) {
-            this.loops.values().forEach(LevelTickLoop::pause);
+            this.loops.values().forEach(loop -> loop.pause());
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             boolean anyTicking = true;
             while (anyTicking && System.nanoTime() < deadline) {
@@ -235,7 +304,53 @@ public class ServerManager {
                 }
             }
         } else {
-            this.loops.values().forEach(LevelTickLoop::resume);
+            this.loops.values().forEach(loop -> loop.resume());
+        }
+    }
+
+    /**
+     * 暂停所有正在运行的维度 loop，并等待各自正在执行的当前拍完全收口（含其内部并行子任务屏障）。
+     * <p>
+     * 用于自动保存 / {@code /save-all} 等需要主线程独占访问各维度区块/实体/玩家数据的全局阶段：
+     * 原版 {@code tickServer} 在主线程调用 {@code saveEverything → playerList.saveAll + saveAllChunks}，
+     * 此时维度 loop 仍在并行 tick 同一批数据；不暂停就会出现「同一维度一边 save 一边 tick」的并发读写。
+     * <p>
+     * 与 {@link #stopLoopsAndWaitIdle()} 的区别：这里只暂停、不 kill，调用方可凭返回值在保存结束后
+     * 通过 {@link #resumeLoops(List)} 恢复；原本已暂停（如 ESC）或已停止的 loop 不会被记录，也不会被误恢复。
+     *
+     * @param timeoutMillis 等待收口的最长毫秒数（超时打日志并强制继续，避免保存永久挂起）
+     * @return 本次实际被暂停的 loop 列表，供 {@link #resumeLoops(List)} 使用
+     */
+    public List<LevelTickLoop> pauseAllLoopsAndWaitIdle(long timeoutMillis) {
+        List<LevelTickLoop> paused = new ArrayList<>();
+        for (LevelTickLoop loop : this.loops.values()) {
+            if (loop.isRunning() && loop.pause()) {
+                paused.add(loop);
+            }
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        for (LevelTickLoop loop : paused) {
+            while (loop.isTicking()) {
+                if (System.nanoTime() > deadline) {
+                    ModZuozhi.LOGGER.warn("[DimThread] 暂停等待维度 {} loop 收口超时（>{}ms），强制继续保存",
+                            loop.getLevel().dimension().location(), timeoutMillis);
+                    break;
+                }
+                LockSupport.parkNanos(100_000L); // 0.1ms 退避
+            }
+        }
+        return paused;
+    }
+
+    /** 恢复由 {@link #pauseAllLoopsAndWaitIdle(long)} 暂停的维度 loop（已停止的 loop 自动跳过）。 */
+    public void resumeLoops(List<LevelTickLoop> paused) {
+        if (paused == null) {
+            return;
+        }
+        for (LevelTickLoop loop : paused) {
+            if (loop.isRunning()) {
+                loop.resume();
+            }
         }
     }
 

@@ -16,6 +16,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.PortalProcessor;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.EndPortalBlock;
 import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.block.Portal;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -88,14 +89,10 @@ public abstract class PortalProcessorMixin {
         if (target == null) {
             return;
         }
-        double scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType());
-        BlockPos targetPos = target.getWorldBorder()
-                .clampToBounds(entity.getX() * scale, entity.getY(), entity.getZ() * scale);
+        BlockPos targetPos = modzuozhi_portalTargetPos(level, entity, target);
         ServerChunkCache cache = target.getChunkSource();
-        int cx = targetPos.getX() >> 4;
-        int cz = targetPos.getZ() >> 4;
-        if (modzuozhi_needTargetChunks(cache, cx, cz)) {
-            cache.addRegionTicket(TicketType.PORTAL, new ChunkPos(cx, cz), modzuozhi_portalRadius(), targetPos);
+        if (modzuozhi_needTargetChunks(target, cache, targetPos)) {
+            modzuozhi_addTargetTickets(target, cache, targetPos);
         }
     }
 
@@ -156,16 +153,14 @@ public abstract class PortalProcessorMixin {
             }
             return; // 无法确定目标维度（未知传送门），不干预
         }
-        double scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType());
-        BlockPos targetPos = target.getWorldBorder()
-                .clampToBounds(entity.getX() * scale, entity.getY(), entity.getZ() * scale);
+        BlockPos targetPos = modzuozhi_portalTargetPos(level, entity, target);
         ServerChunkCache cache = target.getChunkSource();
         int cx = targetPos.getX() >> 4;
         int cz = targetPos.getZ() >> 4;
         // 目标区块（及 5x5 周围区域，暮色 TFTeleporter 会同步 getChunk 5x5）尚未 FULL 加载：
         // 投递 PORTAL ticket 触发异步生成，本 tick 延后传送
-        if (modzuozhi_needTargetChunks(cache, cx, cz)) {
-            cache.addRegionTicket(TicketType.PORTAL, new ChunkPos(cx, cz), modzuozhi_portalRadius(), targetPos);
+        if (modzuozhi_needTargetChunks(target, cache, targetPos)) {
+            modzuozhi_addTargetTickets(target, cache, targetPos);
             // 关键1：handlePortal 在 getPortalDestination 之前已调用 setPortalCooldown()（300tick 冷却）。
             // 若不清冷却，玩家持续站传送门时 setAsInsidePortal 走冷却分支、不再置
             // insidePortalThisTick=true → processPortalTeleportation 返回 false → getPortalDestination
@@ -191,9 +186,19 @@ public abstract class PortalProcessorMixin {
         }
     }
 
-    /** 目标区块 5x5（±2）范围内是否有未 FULL 加载的区块（暮色 TFTeleporter 需同步读 5x5）。 */
+    /**
+     * 目标位置是否需要预加载区块。
+     * <p>
+     * 末地门进入末地时目标固定为出生点平台（5x5 方块，仅跨 1~2 个区块），只检查平台覆盖的区块，
+     * 避免像下界/暮色门那样预加载 5x5 区块造成无谓生成；其余情况仍按 5x5 检查。
+     */
     @Unique
-    private static boolean modzuozhi_needTargetChunks(ServerChunkCache cache, int cx, int cz) {
+    private boolean modzuozhi_needTargetChunks(ServerLevel target, ServerChunkCache cache, BlockPos targetPos) {
+        if (this.portal instanceof EndPortalBlock && target.dimension() == Level.END) {
+            return modzuozhi_haveEndPlatformChunks(cache, targetPos, false);
+        }
+        int cx = targetPos.getX() >> 4;
+        int cz = targetPos.getZ() >> 4;
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {
                 if (cache.getChunkNow(cx + dx, cz + dz) == null) {
@@ -202,6 +207,54 @@ public abstract class PortalProcessorMixin {
             }
         }
         return false;
+    }
+
+    /** 为传送目标投递 PORTAL ticket；末地平台只加载平台覆盖的精确区块（radius=0）。 */
+    @Unique
+    private void modzuozhi_addTargetTickets(ServerLevel target, ServerChunkCache cache, BlockPos targetPos) {
+        if (this.portal instanceof EndPortalBlock && target.dimension() == Level.END) {
+            modzuozhi_haveEndPlatformChunks(cache, targetPos, true);
+            return;
+        }
+        cache.addRegionTicket(TicketType.PORTAL,
+                new ChunkPos(targetPos.getX() >> 4, targetPos.getZ() >> 4),
+                modzuozhi_portalRadius(), targetPos);
+    }
+
+    /**
+     * 检查（或补票）末地平台 5x5 区域覆盖的区块 {@code targetPos.x/z ±2}。
+     *
+     * @param addTickets true 时对未加载区块投递 radius=0 的 PORTAL ticket
+     * @return 是否存在未加载的区块
+     */
+    @Unique
+    private static boolean modzuozhi_haveEndPlatformChunks(ServerChunkCache cache, BlockPos targetPos, boolean addTickets) {
+        int minCx = (targetPos.getX() - 2) >> 4;
+        int maxCx = (targetPos.getX() + 2) >> 4;
+        int minCz = (targetPos.getZ() - 2) >> 4;
+        int maxCz = (targetPos.getZ() + 2) >> 4;
+        boolean missing = false;
+        for (int x = minCx; x <= maxCx; x++) {
+            for (int z = minCz; z <= maxCz; z++) {
+                if (cache.getChunkNow(x, z) == null) {
+                    missing = true;
+                    if (addTickets) {
+                        cache.addRegionTicket(TicketType.PORTAL, new ChunkPos(x, z), 0, targetPos);
+                    }
+                }
+            }
+        }
+        return missing;
+    }
+
+    /** 计算传送目标位置：末地门固定出生点平台/主世界出生点，其余门按坐标缩放。 */
+    @Unique
+    private BlockPos modzuozhi_portalTargetPos(ServerLevel level, Entity entity, ServerLevel target) {
+        if (this.portal instanceof EndPortalBlock) {
+            return target.dimension() == Level.END ? ServerLevel.END_SPAWN_POINT : target.getSharedSpawnPos();
+        }
+        double scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType());
+        return target.getWorldBorder().clampToBounds(entity.getX() * scale, entity.getY(), entity.getZ() * scale);
     }
 
     /** 已打印过的诊断日志（防止刷屏）。 */
@@ -215,6 +268,9 @@ public abstract class PortalProcessorMixin {
         ResourceKey<Level> dim = level.dimension();
         if (this.portal instanceof NetherPortalBlock) {
             return server.getLevel(dim == Level.NETHER ? Level.OVERWORLD : Level.NETHER);
+        }
+        if (this.portal instanceof EndPortalBlock) {
+            return server.getLevel(dim == Level.END ? Level.OVERWORLD : Level.END);
         }
         if (this.portal.getClass().getName().equals(TF_PORTAL_CLASS)) {
             return server.getLevel(dim == TF_DIMENSION ? Level.OVERWORLD : TF_DIMENSION);

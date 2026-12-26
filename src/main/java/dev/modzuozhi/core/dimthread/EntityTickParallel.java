@@ -6,9 +6,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
@@ -73,8 +72,11 @@ public final class EntityTickParallel {
      * {@code IllegalMonitorStateException: attempt to unlock read lock}（实测：大量村民 tick 时
      * 执行 {@code /dimensionalripper fine on} 触发）。用本栈把 lock 时的决定记录下来，unlock 严格按
      * 记录配对（支持嵌套，LIFO），无论 {@code isLockDisabled()} 是否翻转都保持一致。
+     * <p>
+     * 用每线程复用的原始位图栈 {@link LockStack} 实现（前 64 层零分配），避免旧实现每对顶层锁
+     * 都因 {@code ThreadLocal.remove()} 重建 {@code ArrayDeque} 造成的热路径 GC 抖动。
      */
-    private static final ThreadLocal<Deque<Boolean>> LOCK_STACK = ThreadLocal.withInitial(ArrayDeque::new);
+    private static final ThreadLocal<LockStack> LOCK_STACK = ThreadLocal.withInitial(LockStack::new);
 
     static {
         for (int i = 0; i < STRIPE_COUNT; i++) {
@@ -128,12 +130,54 @@ public final class EntityTickParallel {
 
     /** 弹出本线程最近一次 lock 的配对决定（LIFO）；栈空视为未加锁（防御）。 */
     private static boolean popLocked() {
-        Deque<Boolean> stack = LOCK_STACK.get();
-        Boolean locked = stack.pollFirst();
-        if (stack.isEmpty()) {
-            LOCK_STACK.remove();
+        return LOCK_STACK.get().pop();
+    }
+
+    /**
+     * 每线程复用的原始位图栈：前 64 层仅用 {@code long bits} 位运算，零分配；
+     * 超过 64 层再按需扩容到 {@code boolean[]}（常规 AI/section 嵌套远达不到该深度）。
+     * <p>
+     * 不调用 {@code ThreadLocal.remove()}：工作线程数量有限且长期存活，保留实例可让热路径
+     * 完全无分配（借鉴社区 PR #2 的实现思路）。
+     */
+    private static final class LockStack {
+        private long bits;
+        private int depth;
+        private boolean[] overflow;
+
+        void push(boolean locked) {
+            int d = this.depth;
+            if (d < 64) {
+                long mask = 1L << d;
+                if (locked) {
+                    this.bits |= mask;
+                } else {
+                    this.bits &= ~mask;
+                }
+            } else {
+                int idx = d - 64;
+                if (this.overflow == null) {
+                    this.overflow = new boolean[16];
+                } else if (idx >= this.overflow.length) {
+                    this.overflow = Arrays.copyOf(this.overflow, this.overflow.length << 1);
+                }
+                this.overflow[idx] = locked;
+            }
+            this.depth = d + 1;
         }
-        return Boolean.TRUE.equals(locked);
+
+        boolean pop() {
+            int d = this.depth;
+            if (d <= 0) {
+                return false;
+            }
+            d--;
+            this.depth = d;
+            if (d < 64) {
+                return (this.bits & (1L << d)) != 0L;
+            }
+            return this.overflow[d - 64];
+        }
     }
 
     /**

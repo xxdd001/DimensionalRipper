@@ -2,6 +2,7 @@ package dev.modzuozhi.mixin;
 
 import dev.modzuozhi.core.dimthread.DimensionChangeQueue;
 import dev.modzuozhi.core.dimthread.DimThreadCore;
+import dev.modzuozhi.core.dimthread.FineGrainScheduler;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.portal.DimensionTransition;
 import org.spongepowered.asm.mixin.Mixin;
@@ -37,7 +38,7 @@ public abstract class EntityChangeDimensionMixin {
         if (!DimThreadCore.MANAGER.isActive(transition.newLevel().getServer())) {
             return;
         }
-        if (DimThreadCore.owns(Thread.currentThread())) {
+        if (DimThreadCore.owns(Thread.currentThread()) || FineGrainScheduler.inSubTask()) {
             DimensionChangeQueue.schedule((Entity) (Object) this, transition);
             cir.setReturnValue(null);
         }

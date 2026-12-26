@@ -8,7 +8,9 @@ import net.minecraft.core.Holder;
 import net.minecraft.world.entity.ai.village.poi.PoiRecord;
 import net.minecraft.world.entity.ai.village.poi.PoiSection;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.Map;
@@ -28,9 +30,13 @@ import java.util.Set;
 public abstract class PoiSectionMixin {
 
     @Shadow
+    @Final
+    @Mutable
     private final Short2ObjectMap<PoiRecord> records =
             Short2ObjectMaps.synchronize(new Short2ObjectOpenHashMap<>());
 
     @Shadow
+    @Final
+    @Mutable
     private final Map<Holder<PoiType>, Set<PoiRecord>> byType = Maps.newConcurrentMap();
 }

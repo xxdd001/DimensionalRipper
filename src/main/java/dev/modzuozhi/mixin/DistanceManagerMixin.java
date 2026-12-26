@@ -2,6 +2,7 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import dev.modzuozhi.core.dimthread.DistanceManagerLock;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.DistanceManager;
@@ -9,8 +10,6 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.Ticket;
 import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Mixin;
-
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * {@code DistanceManager}（区块 ticket 调度）并发保护。
@@ -26,7 +25,8 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 @Mixin(DistanceManager.class)
 public class DistanceManagerMixin {
-    private static final ReentrantLock LOCK = new ReentrantLock();
+    /** 统一使用 {@link DistanceManagerLock#LOCK}，保证与 EntityCallbacks 回调的全局加锁顺序一致。 */
+    private static final java.util.concurrent.locks.ReentrantLock LOCK = DistanceManagerLock.LOCK;
 
     @WrapMethod(method = "addTicket")
     private void modzuozhi_lockAddTicket(long chunkPos, Ticket<?> ticket, Operation<Void> original) {

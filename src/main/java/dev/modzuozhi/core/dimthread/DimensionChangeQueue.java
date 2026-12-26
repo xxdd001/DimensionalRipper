@@ -4,8 +4,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.portal.DimensionTransition;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * 跨维度传送延期队列：维度 worker 上触发的 {@code changeDimension} 由本队列承接，
@@ -16,7 +16,8 @@ import java.util.Deque;
  * 且主线程 flush 时所有维度 worker 已 awaitCompletion 完成，无竞争。
  */
 public final class DimensionChangeQueue {
-    private static final Deque<PendingChange> queue = new ArrayDeque<>();
+    /** 多个维度 worker 可同时 schedule，主线程并发 flush，必须使用并发队列。 */
+    private static final Queue<PendingChange> queue = new ConcurrentLinkedQueue<>();
 
     private DimensionChangeQueue() {
     }
@@ -40,16 +41,25 @@ public final class DimensionChangeQueue {
      */
     @Nullable
     public static Entity flush() {
+        if (queue.isEmpty()) {
+            return null;
+        }
         PendingChange change;
         Entity result = null;
-        while ((change = queue.pollFirst()) != null) {
-            try {
-                result = change.entity.changeDimension(change.transition);
-            } catch (Throwable t) {
-                DimThreadCore.LOGGER.error("[DimensionChangeQueue] 维度变更异常", t);
+        // flush 期间 changeDimension 可能同步等待目标维度区块 Future，登记主线程区块等待
+        DimThreadCore.MANAGER.beginMainThreadChunkWait();
+        try {
+            while ((change = queue.poll()) != null) {
+                try {
+                    result = change.entity.changeDimension(change.transition);
+                } catch (Throwable t) {
+                    DimThreadCore.LOGGER.error("[DimensionChangeQueue] 维度变更异常", t);
+                }
             }
+            return result;
+        } finally {
+            DimThreadCore.MANAGER.endMainThreadChunkWait();
         }
-        return result;
     }
 
     private record PendingChange(Entity entity, DimensionTransition transition) {

@@ -15,8 +15,10 @@ public class ModZuozhi {
     public static final Logger LOGGER = LogUtils.getLogger();
 
     /**
-     * 全局主开关：false 时整个模组退化为原版（所有并行环节关闭），运行时可由
-     * {@code /dimensionalripper on|off} 切换，无需修改配置或重启。
+     * 全局主开关：false 时整个模组退化为原版（所有并行环节关闭）。
+     * <p>
+     * 默认 true；不提供直接关闭的指令。仅在 {@code FaultGuard} 自动降级时被置为 false，
+     * 恢复由 {@code /dimensionalripper fine on}（会一并恢复全局开启）或重启服务器完成。
      */
     public static volatile boolean ENABLED = true;
 

@@ -10,9 +10,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * 阶段 A（步骤 0）：挂载区块预取到玩家 tick。
  * <p>
- * 玩家实体 tick 只由主线程 {@code playerList.tick()} → {@code ServerPlayer.doTick()} 驱动
- * （维度 worker 已跳过玩家 tick，见 {@link EntityTickParallelMixin}），因此本注入天然运行在
- * 主线程，与维度并行无冲突。预取逻辑本身是纯增益、全 try/catch，任何异常都不影响玩家。
+ * 维度循环模型下，玩家 {@code doTick()} 由所属维度的 {@code LevelTickLoop.tickConnections()} 驱动
+ * （可能运行在维度 worker 线程）。预取逻辑只维护每玩家位置状态并投递线程安全的区块 ticket，
+ * 整体是纯增益、全 try/catch，任何异常都不影响玩家 tick。
  */
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerPrefetchMixin {

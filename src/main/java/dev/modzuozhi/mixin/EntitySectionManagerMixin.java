@@ -5,7 +5,9 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import net.minecraft.world.level.entity.Visibility;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.Collections;
@@ -32,9 +34,13 @@ public abstract class EntitySectionManagerMixin<T extends EntityAccess> {
 
     /** 已注册实体 UUID 集合：并发的 {@code Set}（替换原 {@code HashSet}，读写线程安全）。 */
     @Shadow
+    @Final
+    @Mutable
     final Set<UUID> knownUuids = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     /** 区块可见性表：并发的 {@code Long2ObjectMap}（替换原 {@code Long2ObjectOpenHashMap}，读线程安全）。 */
     @Shadow
+    @Final
+    @Mutable
     private final Long2ObjectMap<Visibility> chunkVisibility = new ConcurrentLong2ObjectMap<>();
 }

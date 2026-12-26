@@ -23,14 +23,6 @@ java {
     withSourcesJar()
 }
 
-// 方案A验证用：无 mod 源码集（仅承载 Demo 资源，不注册任何模组）
-sourceSets {
-    demo {
-        java { srcDir 'src/demo/java' }
-        resources { srcDir 'src/demo/resources' }
-    }
-}
-
 //minecraft.accessTransformers.file rootProject.file('src/main/resources/META-INF/accesstransformer.cfg')
 //minecraft.accessTransformers.publish rootProject.file('src/main/resources/META-INF/accesstransformer.cfg')
 

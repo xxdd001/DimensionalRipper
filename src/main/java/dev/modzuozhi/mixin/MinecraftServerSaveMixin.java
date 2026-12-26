@@ -1,9 +1,12 @@
 package dev.modzuozhi.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.modzuozhi.ModZuozhi;
 import dev.modzuozhi.core.dimthread.DimThreadCore;
 import dev.modzuozhi.core.dimthread.FaultGuard;
 import dev.modzuozhi.core.dimthread.FineGrainScheduler;
+import dev.modzuozhi.core.dimthread.LevelTickLoop;
 import dev.modzuozhi.core.dimthread.ThreadPool;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -45,6 +48,32 @@ public abstract class MinecraftServerSaveMixin {
     @Shadow
     @Final
     protected LevelStorageSource.LevelStorageAccess storageSource;
+
+    /**
+     * 保存全程暂停所有维度 loop，保存结束后恢复。
+     * <p>
+     * 原版 {@code tickServer} 在主线程调用 {@code saveEverything}（自动保存 / {@code /save-all}），
+     * 其内部先 {@code playerList.saveAll()} 再 {@code saveAllChunks()}。此时维度 loop 仍在各自 worker 上
+     * 并行 tick 同一维度的区块、实体与玩家（{@code LevelTickLoop.tickConnections}）；若不暂停，
+     * 保存线程会与 tick 线程并发读写 {@code LevelChunk} / {@code EntitySection} / 玩家数据。
+     * {@code stopServer} 路径已由 {@code stopLoopsAndWaitIdle} 保证独占，但自动保存路径此前缺失。
+     * <p>
+     * 暂停并等待当前拍收口后再执行原保存流程，finally 中恢复；保存期间玩家连接 tick 暂停一个保存窗口，
+     * 属于原版保存本身就会阻塞主线程的同一时间窗，不额外损失。
+     */
+    @WrapMethod(method = "saveEverything")
+    private boolean modzuozhi_pauseLoopsDuringSave(boolean suppressLog, boolean flush, boolean forced,
+                                                   Operation<Boolean> original) {
+        MinecraftServer self = (MinecraftServer) (Object) this;
+        List<LevelTickLoop> paused = DimThreadCore.MANAGER.isActive(self)
+                ? DimThreadCore.MANAGER.pauseAllLoopsAndWaitIdle(FaultGuard.AWAIT_TIMEOUT_MS)
+                : List.of();
+        try {
+            return original.call(suppressLog, flush, forced);
+        } finally {
+            DimThreadCore.MANAGER.resumeLoops(paused);
+        }
+    }
 
     @Inject(method = "saveAllChunks", at = @At("HEAD"), cancellable = true)
     public void modzuozhi_parallelSaveAllChunks(boolean suppressLog, boolean flush, boolean forced,

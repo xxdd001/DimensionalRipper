@@ -2,7 +2,6 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import dev.modzuozhi.core.dimthread.DimThreadCore;
 import net.minecraft.util.thread.BlockableEventLoop;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -20,8 +19,13 @@ import java.util.Queue;
  * 线程 B 已 {@code remove()}，A 的 {@code remove()} 空队列抛 {@code NoSuchElementException}
  * （实测：下界维度 tick 异常，{@code FaultGuard} 计数 1 次）。
  * <p>
- * 仅在<b>本模组维度 worker</b>线程上用 {@code poll()}（空返回 null，不抛异常）替代
- * {@code remove()}：并发被抢走时返回 false（跳过本拍，下一拍自愈）。其它线程保持原版行为不变。
+ * 此外 {@code ServerChunkCache.pollTask()} 直接委托给同一 {@code MainThreadExecutor.pollTask()}，
+ * 因此 Server 线程（等待区块 future 的 {@code managedBlock}）与维度 worker 会同时 poll 同一个
+ * {@code MainThreadExecutor} 队列；原先仅 worker 走安全路径，Server 线程仍可能抛
+ * {@code NoSuchElementException} 导致传送命令失败。
+ * <p>
+ * 现对所有线程统一用 {@code poll()}（空返回 null，不抛异常）替代非原子的 {@code peek()+remove()}：
+ * 被并发抢走时返回 false，下一拍自愈；单线程时语义与原版完全一致。
  */
 @Mixin(BlockableEventLoop.class)
 public abstract class BlockableEventLoopPollMixin<R extends Runnable> {
@@ -41,9 +45,6 @@ public abstract class BlockableEventLoopPollMixin<R extends Runnable> {
 
     @WrapMethod(method = "pollTask")
     private boolean modzuozhi_safePollTask(Operation<Boolean> original) {
-        if (!DimThreadCore.owns(Thread.currentThread())) {
-            return original.call();
-        }
         R r = this.pendingRunnables.peek();
         if (r == null) {
             return false;

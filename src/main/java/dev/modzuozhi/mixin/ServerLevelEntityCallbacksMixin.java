@@ -2,8 +2,11 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import dev.modzuozhi.core.dimthread.DistanceManagerLock;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
  * 第14步（对齐 Async 零锁路线）：{@code ServerLevel$EntityCallbacks} 的可见性/生命周期回调加
@@ -30,15 +33,46 @@ public abstract class ServerLevelEntityCallbacksMixin {
 
     @WrapMethod(method = "onTrackingStart")
     private void modzuozhi_syncTrackingStart(Entity entity, Operation<Void> original) {
-        synchronized (this) {
-            original.call(entity);
+        if (entity instanceof ServerPlayer) {
+            modzuozhi_runPlayerCallbackWithDistanceLock(entity, original);
+        } else {
+            synchronized (this) {
+                original.call(entity);
+            }
         }
     }
 
     @WrapMethod(method = "onTrackingEnd")
     private void modzuozhi_syncTrackingEnd(Entity entity, Operation<Void> original) {
-        synchronized (this) {
-            original.call(entity);
+        if (entity instanceof ServerPlayer) {
+            modzuozhi_runPlayerCallbackWithDistanceLock(entity, original);
+        } else {
+            synchronized (this) {
+                original.call(entity);
+            }
+        }
+    }
+
+    /**
+     * 玩家追踪回调会经 {@code ChunkMap.removeEntity/addEntity → updatePlayerStatus} 进入
+     * {@code DistanceManager.removePlayer/addPlayer}（需要 {@link DistanceManagerLock#LOCK}）。
+     * 维度 worker 的 {@code runAllUpdates} 持有该锁时也会回调 {@code EntityCallbacks}：
+     * 若本回调先拿 EntityCallbacks 监视器再等该锁，就会与 worker 形成 AB-BA 死锁。
+     * <p>
+     * 因此玩家回调必须先拿 {@link DistanceManagerLock#LOCK} 再进入 {@code synchronized(this)}，
+     * 与 worker 的加锁顺序（DistanceManager LOCK → EntityCallbacks）一致。
+     * 仅玩家登录/退出/跨维度时触发，非玩家实体的并行追踪回调完全不走这把全局锁，
+     * 不损失实体并行与维度并行优化力度。
+     */
+    @Unique
+    private void modzuozhi_runPlayerCallbackWithDistanceLock(Entity entity, Operation<Void> original) {
+        DistanceManagerLock.LOCK.lock();
+        try {
+            synchronized (this) {
+                original.call(entity);
+            }
+        } finally {
+            DistanceManagerLock.LOCK.unlock();
         }
     }
 

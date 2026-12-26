@@ -2,12 +2,14 @@ package dev.modzuozhi.core.dimthread;
 
 import com.mojang.logging.LogUtils;
 import dev.modzuozhi.ModZuozhi;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.util.Unit;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 
 import java.util.UUID;
@@ -85,9 +87,11 @@ public final class ChunkPrefetcher {
             STATES.clear();
         }
 
-        // 首次记录位置快照，不产生方向估计
-        if (!state.initialized) {
-            state.init(player, level.getGameTime());
+        // 首次记录位置快照，或在跨维度（传送门/传送命令）后重置：不同维度的坐标/区块不可比较，
+        // 否则会把旧维度坐标当成位移，算出错误方向并朝无关区域疯狂投预取 ticket。
+        ResourceKey<Level> dimension = level.dimension();
+        if (!state.initialized || !dimension.equals(state.lastDimension)) {
+            state.init(player, level);
             return;
         }
 
@@ -133,11 +137,12 @@ public final class ChunkPrefetcher {
                 prefetched++;
             }
         }
-        if (state.firstLog || gameTime - state.lastLogGameTime >= 20) {
+        if (LOGGER.isDebugEnabled() && (state.firstLog || gameTime - state.lastLogGameTime >= 20)) {
             state.firstLog = false;
             state.lastLogGameTime = gameTime;
-            LOGGER.info("[ChunkPrefetcher] 玩家 {} 方向 ({},{}), view={}, sim={}, 预取区间 [{}~{}], 投递 {} 个ticket",
-                    player.getGameProfile().getName(), dirX, dirZ, viewDist, simDist, from, to, prefetched);
+            LOGGER.debug("[ChunkPrefetcher] 玩家 {} 维度 {}, 方向 ({},{}), view={}, sim={}, 预取区间 [{}~{}], 投递 {} 个ticket",
+                    player.getGameProfile().getName(), level.dimension().location(), dirX, dirZ,
+                    viewDist, simDist, from, to, prefetched);
         }
     }
 
@@ -152,6 +157,8 @@ public final class ChunkPrefetcher {
 
     private static final class State {
         boolean initialized;
+        /** 上次记录时玩家所在维度；维度变化（跨维度传送）时重置位置快照，避免跨维度比较坐标。 */
+        ResourceKey<Level> lastDimension;
         double lastX;
         double lastZ;
         int lastChunkX;
@@ -160,14 +167,15 @@ public final class ChunkPrefetcher {
         long lastLogGameTime;
         boolean firstLog;
 
-        void init(ServerPlayer player, long gameTime) {
+        void init(ServerPlayer player, ServerLevel level) {
             this.initialized = true;
+            this.lastDimension = level.dimension();
             this.lastX = player.getX();
             this.lastZ = player.getZ();
             ChunkPos c = player.chunkPosition();
             this.lastChunkX = c.x;
             this.lastChunkZ = c.z;
-            this.lastGameTime = gameTime;
+            this.lastGameTime = level.getGameTime();
             this.firstLog = true;
         }
     }

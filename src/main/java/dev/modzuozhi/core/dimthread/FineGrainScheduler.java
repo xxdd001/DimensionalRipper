@@ -28,9 +28,9 @@ import static dev.modzuozhi.core.dimthread.DimThreadCore.MOD_ID;
  *     <li><b>独立线程池</b>：子任务使用 {@link #SUB_POOL} 专用池，与维度 worker 池解耦。
  *         否则"维度 worker 阻塞 await 等待子任务"会占满维度池线程，导致子任务永远无人执行
  *         而死锁（这也是之前必现死锁的根因）。独立池固定 CPU 线程，从结构上不可能死锁。</li>
- *     <li><b>独立开关</b>：{@link #isEnabled()} 默认关闭（保守）。关闭时 {@link Barrier#submit}
+ *     <li><b>独立开关</b>：{@link #isEnabled()} 默认开启（与 README 一致）；关闭时 {@link Barrier#submit}
  *         直接同步执行，行为完全退化为串行，绝不引入并发风险；由 {@code /dimensionalripper fine on|off}
- *         运行时切换。</li>
+ *         运行时切换，连续异常时由 {@link FaultGuard} 自动关闭。</li>
  *     <li><b>异常隔离</b>：子任务异常只记录日志，不中断本维度 tick，也不污染外层维度收口。</li>
  * </ul>
  */

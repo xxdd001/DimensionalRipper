@@ -3,7 +3,9 @@ package dev.modzuozhi.mixin;
 import dev.modzuozhi.core.collection.Int2ObjectConcurrentHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.server.level.ChunkMap;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 /**
@@ -30,5 +32,7 @@ import org.spongepowered.asm.mixin.Shadow;
 public abstract class ChunkMapEntityMapMixin {
 
     @Shadow
+    @Final
+    @Mutable
     private final Int2ObjectMap<?> entityMap = new Int2ObjectConcurrentHashMap<>();
 }

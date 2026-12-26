@@ -2,6 +2,7 @@ package dev.modzuozhi.mixin;
 
 import dev.modzuozhi.core.dimthread.DimThreadCore;
 import dev.modzuozhi.core.dimthread.DimensionChangeQueue;
+import dev.modzuozhi.core.dimthread.FaultGuard;
 import dev.modzuozhi.core.dimthread.TpsTracker;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -44,6 +45,9 @@ public abstract class MinecraftServerDimMixin {
     private void modzuozhi_worldizedTickChildren(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
         // 无论开关状态，每 tick 记录 TPS（供 /dimensionalripper status 对比优化效果）
         TpsTracker.tick();
+
+        // 若此前因主线程等待目标区块而延迟了故障回退，此时已脱离等待窗口，安全执行回退
+        FaultGuard.flushPendingFallback();
 
         MinecraftServer self = (MinecraftServer) (Object) this;
         if (!DimThreadCore.MANAGER.isActive(self)) {

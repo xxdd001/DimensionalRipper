@@ -3,7 +3,9 @@ package dev.modzuozhi.mixin;
 import dev.modzuozhi.core.collection.ConcurrentLong2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.minecraft.world.level.chunk.storage.SectionStorage;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.Optional;
@@ -31,6 +33,8 @@ import java.util.Optional;
 public abstract class SectionStorageMixin<R> {
 
     @Shadow
+    @Final
+    @Mutable
     private final Long2ObjectMap<Optional<R>> storage =
             new ConcurrentLong2ObjectMap<>();
 }

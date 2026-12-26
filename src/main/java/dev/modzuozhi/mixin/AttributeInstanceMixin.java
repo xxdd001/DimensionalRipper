@@ -5,7 +5,9 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 import java.util.Map;
@@ -22,13 +24,19 @@ import java.util.concurrent.ConcurrentHashMap;
 public abstract class AttributeInstanceMixin {
 
     @Shadow
+    @Final
+    @Mutable
     private final Map<AttributeModifier.Operation, Map<ResourceLocation, AttributeModifier>> modifiersByOperation =
             new ConcurrentHashMap<>();
 
     @Shadow
+    @Final
+    @Mutable
     private final Map<ResourceLocation, AttributeModifier> modifierById = new ConcurrentHashMap<>();
 
     @Shadow
+    @Final
+    @Mutable
     private final Map<ResourceLocation, AttributeModifier> permanentModifiers = new ConcurrentHashMap<>();
 
     @WrapMethod(method = "getModifiers(Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;)Ljava/util/Map;")

@@ -52,8 +52,7 @@ public final class MasterCommand {
                                         .executes(MasterCommand::teWhitelist)))
                         .then(literal("teunwhitelist")
                                 .then(net.minecraft.commands.Commands.argument("type", net.minecraft.commands.arguments.ResourceLocationArgument.id())
-                                        .executes(MasterCommand::teUnwhitelist)))
-                        .then(literal("status").executes(MasterCommand::status)));
+                                        .executes(MasterCommand::teUnwhitelist))));
     }
 
     private static int setFine(CommandContext<CommandSourceStack> ctx, boolean enabled) {
@@ -126,20 +125,23 @@ public final class MasterCommand {
 
         ServerLevel level = ctx.getSource().getLevel();
         ResourceKey<Level> dimension = level.dimension();
-        // 维度并行激活时：维度 loop 的真实 MSPT（recordDimension 持续更新）；
+        // 维度并行激活时：同时展示当前维度 loop 的完整工作耗时 TPS 与主线程 TPS；
+        // 后者能捕获批量登录/命令、playerList 广播等主线程阻塞。
         // 全局被 FaultGuard 降级关闭（退回原版串行，维度 loop 已停、recordDimension 不再更新）时：
         // 用主线程 tick 间隔样本，它才是当前真实 tick 周期。
-        double tps = DimThreadCore.MANAGER.isActive(level.getServer())
-                ? TpsTracker.tps(dimension)
-                : TpsTracker.tps();
+        boolean active = DimThreadCore.MANAGER.isActive(level.getServer());
+        double mainTps = TpsTracker.tps();
+        String tpsText = active
+                ? String.format("TPS：%.1f（主线程 %.1f）", TpsTracker.tps(dimension), mainTps)
+                : String.format("TPS：%.1f（原版串行）", mainTps);
 
         String msg = String.format(
                 "modzuozhi 状态：细粒度=%s%s，分片并行=%s，禁碰撞=%s，故障原因：%s\n"
-                        + "当前维度：%s，TPS：%.1f，掉拍分片累计：实体 %d / TE %d / 区块环境 %d",
+                        + "当前维度：%s，%s，掉拍分片累计：实体 %d / TE %d / 区块环境 %d",
                 fine, fineMark,
                 EntityTickParallel.isSharded() ? "开启" : "关闭",
                 noCollide, reason,
-                dimensionName(dimension), tps,
+                dimensionName(dimension), tpsText,
                 EntityTickParallel.missedShards(), ShardGate.teMissed(), ShardGate.chunkMissed());
         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return 1;

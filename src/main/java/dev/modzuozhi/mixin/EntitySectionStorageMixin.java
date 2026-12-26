@@ -10,7 +10,9 @@ import it.unimi.dsi.fastutil.longs.LongSortedSet;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 
 /**
@@ -42,10 +44,14 @@ public abstract class EntitySectionStorageMixin<T extends EntityAccess> {
 
     /** 结构存储：并发的 {@code Long2ObjectMap}（替换原 {@code Long2ObjectOpenHashMap}，读路径无锁安全）。 */
     @Shadow
+    @Final
+    @Mutable
     private final Long2ObjectMap<EntitySection<T>> sections = new ConcurrentLong2ObjectMap<>();
 
     /** 有序 section key 集：并发的 {@code LongSortedSet}（替换原 {@code LongAVLTreeSet}，subSet 弱一致）。 */
     @Shadow
+    @Final
+    @Mutable
     private final LongSortedSet sectionIds = new ConcurrentLongSortedSet();
 
     /**
