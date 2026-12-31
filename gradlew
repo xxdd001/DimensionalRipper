@@ -24,10 +24,13 @@ fi
 if [ "$cygwin" = "false" -a "$darwin" = "false" -a "$nonstop" = "false" ]; then
     MAX_FD_LIMIT=$(ulimit -H -n)
     if [ $? -eq 0 ]; then
-        if [ "$MAX_FD" = "maximum" -o "$MAX_FD" = "max" ]; then
+        MAX_FD=$(ulimit -n)
+        if [ "$MAX_FD" = "unlimited" -o "$MAX_FD" = "maximum" -o "$MAX_FD" = "max" ]; then
             MAX_FD=$MAX_FD_LIMIT
         fi
-        ulimit -n $MAX_FD
+        if [ -n "$MAX_FD" ]; then
+            ulimit -n $MAX_FD
+        fi
     fi
 fi
 
