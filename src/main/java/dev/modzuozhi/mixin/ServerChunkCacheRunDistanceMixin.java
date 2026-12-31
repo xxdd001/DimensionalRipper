@@ -2,33 +2,53 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import dev.modzuozhi.core.dimthread.DistanceManagerLock;
+import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 
-/**
- * 串行化同一维度的区块距离更新（修复并发 {@code runGenerationTasks} 的 CME 与 claim/release
- * 计数异常）。
- * <p>
- * {@code runDistanceManagerUpdates}（内部：{@code DistanceManager.runAllUpdates} →
- * {@code scheduleGenerationTask} 向 {@code ChunkMap.pendingGenerationTasks}（普通 ArrayList）
- * add；以及 {@code ChunkMap.runGenerationTasks} 遍历 + clear，并对其中的生成任务 claim/release）
- * 必须<b>单线程</b>执行。维度 loop 模型下，该维度 worker（{@code level.tick → ServerChunkCache
- * .tick}）与保存线程（{@code save → runDistanceManagerUpdates}）等路径<b>并发</b>调用时：
- * 同时遍历/修改 {@code pendingGenerationTasks} 抛 {@code ConcurrentModificationException}，
- * 且对同一 {@code GenerationChunkHolder} 重复 claim/release 抛
- * {@code IllegalStateException: More releases than claims}（实测：下界维度 tick 异常 +
- * Worker 线程异常）。
- * <p>
- * 用 {@code synchronized(this)}（每 {@code ServerChunkCache} 一把锁）把所有调用者串行化：
- * 生成任务 add/遍历/claim 互斥，release（ChunkMap 生成线程异步）与 claim 自然配对，计数平衡。
- */
+/** 同一把锁覆盖 runAllUpdates 和 runGenerationTasks，保持生成任务的领取和释放次序。 */
 @Mixin(ServerChunkCache.class)
-public abstract class ServerChunkCacheRunDistanceMixin {
+public abstract class ServerChunkCacheRunDistanceMixin implements DistanceManagerLock.Owner {
+    @Shadow @Final private DistanceManager distanceManager;
+
+    @Override
+    public DistanceManagerLock modzuozhi_distanceLock() {
+        return DistanceManagerLock.of(distanceManager);
+    }
 
     @WrapMethod(method = "runDistanceManagerUpdates")
     private boolean modzuozhi_syncRunDistanceUpdates(Operation<Boolean> original) {
-        synchronized (this) {
+        DistanceManagerLock lock = modzuozhi_distanceLock();
+        var stats = dev.modzuozhi.core.dimthread.PerfStats.owner();
+        long start = stats == null ? 0 : System.nanoTime();
+        lock.lock();
+        try {
             return original.call();
+        } finally {
+            lock.unlock();
+            if (stats != null) stats.distanceWorkNs.add(System.nanoTime() - start);
+        }
+    }
+
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "move",
+            at = @org.spongepowered.asm.mixin.injection.At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap;move(Lnet/minecraft/server/level/ServerPlayer;)V"),
+            require = 0)
+    private void modzuozhi_measureMove(net.minecraft.server.level.ChunkMap map,
+            net.minecraft.server.level.ServerPlayer player, Operation<Void> original) {
+        var stats = dev.modzuozhi.core.dimthread.PerfStats.owner();
+        if (stats == null || !dev.modzuozhi.core.dimthread.PlayerPacketQueue.isExecuting()) {
+            original.call(map, player);
+            return;
+        }
+        long before = System.nanoTime();
+        try { original.call(map, player); }
+        finally {
+            stats.moveNs.add(System.nanoTime() - before);
+            stats.moves.increment();
         }
     }
 }

@@ -47,9 +47,37 @@ public final class DimThreadCore {
         }
     }
 
+    /** Fixed-arity hot path. Both owners are restored even if the task throws. */
+    static void runLevelSlice(Runnable task, Object world, Object source) {
+        IMutableMainThread first = (IMutableMainThread) world;
+        IMutableMainThread second = (IMutableMainThread) source;
+        Thread previousWorld = first.dimThreads$getMainThread();
+        Thread previousSource = second.dimThreads$getMainThread();
+        Thread worker = Thread.currentThread();
+        first.dimThreads$setMainThread(worker);
+        try {
+            second.dimThreads$setMainThread(worker);
+            try {
+                task.run();
+            } finally {
+                second.dimThreads$setMainThread(previousSource);
+            }
+        } finally {
+            first.dimThreads$setMainThread(previousWorld);
+        }
+    }
+
+    static String workerName(String name) {
+        return MOD_ID + "_server_" + name;
+    }
+
+    static void attachNamed(Thread thread, String target) {
+        if (!target.equals(thread.getName())) thread.setName(target);
+    }
+
     /** 给 worker 线程命名，便于在崩溃报告中识别。 */
     public static void attach(Thread thread, String name) {
-        thread.setName(MOD_ID + "_server_" + name);
+        attachNamed(thread, workerName(name));
     }
 
     public static void attach(Thread thread, ServerLevel world) {

@@ -36,7 +36,9 @@ public final class ConcurrentLong2ObjectMap<V> extends Long2ObjectOpenHashMap<V>
     @Override
     public V get(long key) {
         V v = backing.get(key);
-        return (v == null && !backing.containsKey(key)) ? defaultReturnValue() : v;
+        // ConcurrentHashMap never stores null. A second lookup could see a later insertion
+        // and mistakenly return the old null instead of the fastutil default (HIDDEN).
+        return v == null ? defaultReturnValue() : v;
     }
 
     @Override

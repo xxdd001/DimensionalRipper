@@ -17,8 +17,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerPrefetchMixin {
 
+    @org.spongepowered.asm.mixin.Unique
+    private final ChunkPrefetcher.State modzuozhi_prefetchState = new ChunkPrefetcher.State();
+
     @Inject(method = "doTick", at = @At("HEAD"))
     private void modzuozhi_prefetchChunks(CallbackInfo ci) {
-        ChunkPrefetcher.onPlayerTick((ServerPlayer) (Object) this);
+        ChunkPrefetcher.onPlayerTick((ServerPlayer) (Object) this, modzuozhi_prefetchState);
     }
 }

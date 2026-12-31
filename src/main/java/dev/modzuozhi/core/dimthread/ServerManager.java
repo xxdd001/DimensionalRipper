@@ -6,8 +6,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -64,8 +62,30 @@ public class ServerManager {
         public volatile ServerLevel level;
     }
 
+    LevelTickLoop scheduledOwner(ServerLevel level) {
+        LevelTickLoop loop = loops.get(level);
+        return loop != null && loop.isRunning() && ((IMutableMainThread) level).dimThreads$getMainThread() == Thread.currentThread()
+                && DimThreadCore.owns(Thread.currentThread()) ? loop : null;
+    }
+
+    LevelTickLoop terrainLoop(ServerLevel level){
+        LevelTickLoop loop=loops.get(level);
+        return loop!=null && loop.isRunning() && loop.isScheduled() && !loop.isPaused()?loop:null;
+    }
+
+    public void signalChunkSend(ServerLevel level){
+        if(!ProgressLane.ENABLED || !ChunkMaintenance.ENABLED)return;
+        var loop=terrainLoop(level);
+        if(loop!=null && loop.progress.markSend())loop.wake();
+    }
+
+    public void wake(ServerLevel level) {
+        LevelTickLoop loop = loops.get(level);
+        if (loop != null) loop.wake();
+    }
+
     public void beginMainThreadChunkWait() {
-        this.mainThreadChunkWaits.incrementAndGet();
+        if (mainThreadChunkWaits.getAndIncrement() == 0) loops.values().forEach(LevelTickLoop::wake);
     }
 
     public void endMainThreadChunkWait() {
@@ -76,7 +96,15 @@ public class ServerManager {
         return this.mainThreadChunkWaits.get() > 0;
     }
 
+    private volatile java.lang.ref.WeakReference<MinecraftServer> stopped = new java.lang.ref.WeakReference<>(null);
+
+    public void stopped(MinecraftServer server) {
+        stopped = new java.lang.ref.WeakReference<>(server);
+        clientPaused = false;
+    }
+
     public boolean isActive(MinecraftServer server) {
+        if (stopped.get() == server) return false;
         // 每次调用都叠加全局开关，保证 /dimensionalripper off 立即退回原版
         return ModZuozhi.isEnabled() && this.actives.computeIfAbsent(server, s -> true);
     }
@@ -174,9 +202,51 @@ public class ServerManager {
         return pool;
     }
 
-    /** 获取（懒创建）某维度的独立 tick 循环。 */
+    // Weak keys prevent a late callback from resurrecting a retired world without retaining it.
+    // Only the slow creation path and lifecycle transitions need the manager monitor.
+    private final java.util.WeakHashMap<ServerLevel, Boolean> retired = new java.util.WeakHashMap<>();
+    private final java.util.IdentityHashMap<ServerLevel,Boolean> snapshot = new java.util.IdentityHashMap<>();
+
+    public boolean retired(ServerLevel level) {
+        LevelTickLoop loop = loops.get(level);
+        if (loop != null) return !loop.isRunning();
+        synchronized (this) { return retired.containsKey(level); }
+    }
+
+    // Server thread only. Also catch mods removing a world without posting LevelEvent.Unload.
+    public void syncLevels(MinecraftServer server) {
+        try {
+            for (ServerLevel level : server.getAllLevels()) snapshot.put(level, Boolean.TRUE);
+            for (LevelTickLoop loop : loops.values()) {
+                ServerLevel old = loop.getLevel();
+                if (loop.isRunning() && old.getServer() == server && !snapshot.containsKey(old))
+                    removeLoop(old);
+            }
+            for (ServerLevel level : snapshot.keySet()) {
+                LevelTickLoop loop = getLoop(level);
+                if (loop != null) loop.scheduleIfNeeded();
+            }
+        } finally {
+            snapshot.clear();
+        }
+    }
+
+    /** Returns null for a retired world or while its previous incarnation is draining. */
     public LevelTickLoop getLoop(ServerLevel level) {
-        return this.loops.computeIfAbsent(level, l -> new LevelTickLoop(l, getMasterPool()));
+        LevelTickLoop existing = loops.get(level);
+        if (existing != null) return existing.isRunning() ? existing : null;
+        synchronized (this) {
+            if (retired.containsKey(level) || stopped.get() == level.getServer()) return null;
+            for (ServerLevel other : loops.keySet()) {
+                if (other != level && other.getServer() == level.getServer()
+                        && other.dimension().equals(level.dimension())) return null;
+            }
+            return loops.computeIfAbsent(level, l -> {
+                LevelTickLoop loop = new LevelTickLoop(l, getMasterPool());
+                if (freezeOwner != null || clientPaused) loop.pause();
+                return loop;
+            });
+        }
     }
 
     /**
@@ -188,7 +258,8 @@ public class ServerManager {
      */
     public boolean isLoopScheduled(ServerLevel level) {
         LevelTickLoop loop = this.loops.get(level);
-        return loop != null && loop.isScheduled();
+        return loop != null && loop.isScheduled()
+                && !(Thread.currentThread() == batchOwner && batchIncludes(loop));
     }
 
     /**
@@ -199,7 +270,8 @@ public class ServerManager {
      * 主线程（reconcile）与 loop 线程并发调用。
      */
     public void routeConnection(Connection connection, ServerLevel level) {
-        ConnectionRoute route = this.connectionRoutes.computeIfAbsent(connection, c -> new ConnectionRoute());
+        ConnectionRoute route = connectionRoutes.get(connection);
+        if (route == null) route = getOrCreateConnectionRoute(connection);
         if (route.level == level) {
             return; // 稳态无锁快速路径
         }
@@ -209,6 +281,8 @@ public class ServerManager {
             if (old == level) {
                 return;
             }
+            LevelTickLoop destination = getLoop(level);
+            if (destination == null) return;
             // 先切换归属，再增删 loop 集合；旧 loop 即使持有迭代快照，也会在锁内检查归属后跳过
             route.level = level;
             if (old != null) {
@@ -217,7 +291,7 @@ public class ServerManager {
                     oldLoop.removeConnection(connection);
                 }
             }
-            this.getLoop(level).addConnection(connection);
+            if (!destination.tryAddConnection(connection, route)) route.level = null;
         } finally {
             route.gate.unlock();
         }
@@ -262,16 +336,25 @@ public class ServerManager {
      * {@code playerList.getPlayers()}，按玩家当前 {@code serverLevel()} 调用 {@link #routeConnection}。
      * 已在正确 loop 中的连接是 no-op，仅发生实际迁移时才增删。单机/少量玩家时开销可忽略。
      */
+    private ServerPlayer[] playerBuffer = new ServerPlayer[0];
+
     public void reconcileConnections(MinecraftServer server) {
-        // 快照拷贝：playerList.getPlayers() 返回不可变包装，高负载下（大量假人批量上线/下线）
-        // 原列表可能被并发修改 → 遍历报 ConcurrentModificationException。拷贝后迭代安全。
-        for (ServerPlayer player : new java.util.ArrayList<>(server.getPlayerList().getPlayers())) {
-            if (player.connection != null) {
-                Connection connection = player.connection.getConnection();
-                if (connection != null) {
-                    routeConnection(connection, player.serverLevel());
-                }
+        // Main-thread snapshot. Never retain a player after this pass.
+        var players = server.getPlayerList().getPlayers();
+        if (playerBuffer.length > 256 && players.size() < playerBuffer.length / 4)
+            playerBuffer = new ServerPlayer[players.size()];
+        ServerPlayer[] snapshot = players.toArray(playerBuffer);
+        try {
+            for (ServerPlayer player : snapshot) {
+                if (player == null) continue;
+                var listener = player.connection;
+                if (listener == null) continue;
+                Connection connection = listener.getConnection();
+                if (connection != null && connection.isConnected()) routeConnection(connection, player.serverLevel());
             }
+        } finally {
+            java.util.Arrays.fill(snapshot, null);
+            if (snapshot.length <= 16384) playerBuffer = snapshot;
         }
     }
 
@@ -287,79 +370,204 @@ public class ServerManager {
      * 恢复时：重新排程所有维度 loop。LAN 开放时客户端 {@code isPaused()} 恒 false，不会误暂停。
      */
     public void setPaused(boolean paused) {
-        if (paused) {
-            this.loops.values().forEach(loop -> loop.pause());
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            boolean anyTicking = true;
-            while (anyTicking && System.nanoTime() < deadline) {
-                anyTicking = false;
-                for (LevelTickLoop loop : this.loops.values()) {
-                    if (loop.isTicking()) {
-                        anyTicking = true;
-                        break;
-                    }
-                }
-                if (anyTicking) {
-                    LockSupport.parkNanos(100_000L); // 0.1ms 退避
-                }
+        synchronized (this) {
+            if (paused == clientPaused) return;
+            clientPaused = paused;
+            if (freezeOwner != null) return;
+            if (!paused) {
+                resumeAvailable();
+                return;
             }
-        } else {
-            this.loops.values().forEach(loop -> loop.resume());
+            loops.values().forEach(LevelTickLoop::pause);
         }
+        if (!waitIdle(5000L)) ModZuozhi.LOGGER.warn("等待客户端暂停超时");
     }
 
-    /**
-     * 暂停所有正在运行的维度 loop，并等待各自正在执行的当前拍完全收口（含其内部并行子任务屏障）。
-     * <p>
-     * 用于自动保存 / {@code /save-all} 等需要主线程独占访问各维度区块/实体/玩家数据的全局阶段：
-     * 原版 {@code tickServer} 在主线程调用 {@code saveEverything → playerList.saveAll + saveAllChunks}，
-     * 此时维度 loop 仍在并行 tick 同一批数据；不暂停就会出现「同一维度一边 save 一边 tick」的并发读写。
-     * <p>
-     * 与 {@link #stopLoopsAndWaitIdle()} 的区别：这里只暂停、不 kill，调用方可凭返回值在保存结束后
-     * 通过 {@link #resumeLoops(List)} 恢复；原本已暂停（如 ESC）或已停止的 loop 不会被记录，也不会被误恢复。
-     *
-     * @param timeoutMillis 等待收口的最长毫秒数（超时打日志并强制继续，避免保存永久挂起）
-     * @return 本次实际被暂停的 loop 列表，供 {@link #resumeLoops(List)} 使用
-     */
-    public List<LevelTickLoop> pauseAllLoopsAndWaitIdle(long timeoutMillis) {
-        List<LevelTickLoop> paused = new ArrayList<>();
-        for (LevelTickLoop loop : this.loops.values()) {
-            if (loop.isRunning() && loop.pause()) {
-                paused.add(loop);
+    // 先让 worker 释放 gate 返回，再由服务器线程收口。保留原版移除玩家与保存流程。
+    public void requestOwnerStop(MinecraftServer server) {
+        if (server.isSameThread()) finishOwnerStop(server);
+        else server.execute(() -> finishOwnerStop(server));
+    }
+
+    private void finishOwnerStop(MinecraftServer server) {
+        if (!server.isRunning() || !server.isSameThread()) return;
+        prepareOwnerStop(server);
+        server.halt(false);
+    }
+
+    public void prepareOwnerStop(MinecraftServer server) {
+        if (!server.isSameThread() || !isActive(server)) return;
+        stopLoopsAndWaitIdle();
+        killAllLoops();
+        stopped(server);
+    }
+
+    // 仅批量登录占用。目标维度用于构造和传送，主世界用于无存档玩家首次登录。
+    private volatile Thread batchOwner;
+    private LevelTickLoop spawnLoop, targetLoop;
+
+    private java.util.Set<LevelTickLoop> killLoops;
+
+    private boolean batchIncludes(LevelTickLoop loop) {
+        return loop == spawnLoop || loop == targetLoop || (killLoops != null && killLoops.contains(loop));
+    }
+
+    // Only the server thread can borrow worlds. Do not hold this monitor while workers finish.
+    boolean beginKillBatch(java.util.Set<ServerLevel> worlds, long timeoutMs) {
+        java.util.Set<LevelTickLoop> selected = new java.util.LinkedHashSet<>();
+        synchronized (this) {
+            if (worlds.isEmpty() || freezeOwner != null || batchOwner != null || clientPaused) return false;
+            for (ServerLevel world : worlds) {
+                LevelTickLoop loop = loops.get(world);
+                if (!world.getServer().isSameThread() || loop == null || !loop.isScheduled()
+                        || !loop.isRunning() || loop.isPaused()) return false;
+                selected.add(loop);
             }
+            killLoops = selected;
+            batchOwner = Thread.currentThread();
+            for (LevelTickLoop loop : selected) loop.pause();
         }
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-        for (LevelTickLoop loop : paused) {
+        long deadline = System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (LevelTickLoop loop : selected) {
             while (loop.isTicking()) {
-                if (System.nanoTime() > deadline) {
-                    ModZuozhi.LOGGER.warn("[DimThread] 暂停等待维度 {} loop 收口超时（>{}ms），强制继续保存",
-                            loop.getLevel().dimension().location(), timeoutMillis);
-                    break;
+                if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline) {
+                    endKillBatch();
+                    return false;
                 }
-                LockSupport.parkNanos(100_000L); // 0.1ms 退避
+                LockSupport.parkNanos(100_000L);
             }
         }
-        return paused;
+        return true;
     }
 
-    /** 恢复由 {@link #pauseAllLoopsAndWaitIdle(long)} 暂停的维度 loop（已停止的 loop 自动跳过）。 */
-    public void resumeLoops(List<LevelTickLoop> paused) {
-        if (paused == null) {
-            return;
+    synchronized void endKillBatch() {
+        if (Thread.currentThread()!=batchOwner || killLoops==null)
+            throw new IllegalStateException("Invalid kill owner");
+        var selected = killLoops;
+        batchOwner = null;
+        killLoops = null;
+        if (freezeOwner == null && !clientPaused)
+            for (LevelTickLoop loop : selected) loop.resume();
+    }
+
+    private void resumeAvailable() {
+        for (LevelTickLoop loop : loops.values()) {
+            if (!batchIncludes(loop)) loop.resume();
         }
-        for (LevelTickLoop loop : paused) {
-            if (loop.isRunning()) {
-                loop.resume();
+    }
+
+    public boolean beginLoginBatch(ServerLevel spawn, ServerLevel target, long timeoutMs) {
+        synchronized (this) {
+            if (freezeOwner != null || batchOwner != null || clientPaused) return false;
+            spawnLoop = getLoop(spawn);
+            targetLoop = getLoop(target);
+            if (spawnLoop == null || targetLoop == null) {
+                spawnLoop = targetLoop = null;
+                return false;
+            }
+            spawnLoop.pause();
+            if (targetLoop != spawnLoop) targetLoop.pause();
+            batchOwner = Thread.currentThread();
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (spawnLoop.isTicking() || targetLoop.isTicking()) {
+            if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline) {
+                endLoginBatch();
+                return false;
+            }
+            LockSupport.parkNanos(100_000L);
+        }
+        return true;
+    }
+
+    public synchronized void endLoginBatch() {
+        if (Thread.currentThread() != batchOwner) throw new IllegalStateException("Invalid batch owner");
+        LevelTickLoop spawn = spawnLoop, target = targetLoop;
+        batchOwner = null;
+        spawnLoop = targetLoop = null;
+        if (freezeOwner == null && !clientPaused) {
+            spawn.resume();
+            if (target != spawn) target.resume();
+        }
+    }
+
+    private volatile boolean clientPaused;
+    boolean isClientPaused() { return clientPaused; }
+    private Thread freezeOwner;
+    private int freezeDepth;
+
+    public boolean freeze(long timeoutMs) {
+        synchronized (this) {
+            if (freezeOwner != null && freezeOwner != Thread.currentThread()) return false;
+            if (freezeDepth++ > 0) return true;
+            freezeOwner = Thread.currentThread();
+            loops.values().forEach(LevelTickLoop::pause);
+        }
+        if (waitIdle(timeoutMs)) return true;
+        thaw();
+        ModZuozhi.LOGGER.error("维度尚未停止写入，取消本次操作");
+        return false;
+    }
+
+    private boolean waitIdle(long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (LevelTickLoop loop : loops.values()) {
+            while (loop.isTicking()) {
+                if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline) return false;
+                LockSupport.parkNanos(100_000L);
             }
         }
+        return FineGrainScheduler.activeSubTasks() == 0;
     }
 
-    /** 移除并停止某维度的 loop（维度卸载时调用）。 */
+    public synchronized void thaw() {
+        if (freezeOwner != Thread.currentThread()) throw new IllegalStateException("Invalid freeze owner");
+        if (--freezeDepth != 0) return;
+        freezeOwner = null;
+        if (!clientPaused) resumeAvailable();
+    }
+
+    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<ConnectionRoute, ServerLevel>
+            ROUTE_LEVEL = java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
+                    ConnectionRoute.class, ServerLevel.class, "level");
+
     public void removeLoop(ServerLevel level) {
-        LevelTickLoop loop = this.loops.remove(level);
-        if (loop != null) {
-            loop.kill();
+        LevelTickLoop loop;
+        synchronized (this) {
+            retired.put(level, Boolean.TRUE);
+            loop = loops.get(level);
+            if (loop != null) loop.kill();
         }
+        DimensionChangeQueue.discard(level);
+        if (loop == null) return;
+        // A worker (including a child shard) must never wait for its own parent barrier.
+        loop.whenIdle(() -> ChunkDriver.whenIdle(level, () -> finishRemoval(level, loop)));
+        if (level.getServer().isSameThread() && !DimThreadCore.owns(Thread.currentThread())
+                && !FineGrainScheduler.inSubTask() && !isMainThreadChunkWait()) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (loops.get(level) == loop) {
+                // A third-party tick may itself require a task on the server thread.
+                // Keep the old entry as a fence until its finally block signals completion.
+                if (System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
+                    ModZuozhi.LOGGER.warn("[DimThread] 维度 {} 尚未退出，延后清理并阻止同名循环启动", level.dimension());
+                    return;
+                }
+                LockSupport.parkNanos(100_000L);
+            }
+        }
+    }
+
+    private synchronized void finishRemoval(ServerLevel level, LevelTickLoop loop) {
+        if (loops.get(level) != loop) return;
+        loop.releaseWorldReferences();
+        // Preserve the connection lock and any concurrent transfer to a different world.
+        connectionRoutes.values().forEach(route -> ROUTE_LEVEL.compareAndSet(route, level, null));
+        var key = level.dimension();
+        TpsTracker.forget(key);
+        EntityTickParallel.forget(key);
+        ShardGate.forget(key);
+        FaultGuard.forget(key);
+        loops.remove(level, loop);
     }
 
     /**
@@ -374,7 +582,7 @@ public class ServerManager {
      * <p>
      * 因此先 kill 全部 loop（停掉下一拍，配合 ticking 标志阻止再进入），再自旋等待每个 loop 的
      * {@code isTicking()==false}（worker 已完全退出当前 tick，含内部子任务屏障收口），
-     * 带 30s 看门狗防止异常场景下永久阻塞。
+     * 每 30 秒报告仍未停止的维度，禁止与未结束的写入并行保存。
      */
     public void stopLoopsAndWaitIdle() {
         this.loops.values().forEach(LevelTickLoop::kill);
@@ -382,9 +590,9 @@ public class ServerManager {
         for (LevelTickLoop loop : this.loops.values()) {
             while (loop.isTicking()) {
                 if (System.nanoTime() > deadline) {
-                    ModZuozhi.LOGGER.warn("[DimThread] 等待维度 {} loop 收口超时（>30s），强制继续",
+                    ModZuozhi.LOGGER.warn("[DimThread] 等待维度 {} loop 收口超时，继续等待以保护存档",
                             loop.getLevel().dimension().location());
-                    break;
+                    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
                 }
                 LockSupport.parkNanos(100_000L); // 0.1ms 退避
             }

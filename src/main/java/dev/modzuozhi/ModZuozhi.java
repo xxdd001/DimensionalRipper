@@ -40,6 +40,13 @@ public class ModZuozhi {
     @EventBusSubscriber(modid = MOD_ID)
     public static class CommandRegistration {
         @SubscribeEvent
+        public static void onWorldUnload(net.neoforged.neoforge.event.level.LevelEvent.Unload event) {
+            if (event.getLevel() instanceof net.minecraft.server.level.ServerLevel world) {
+                dev.modzuozhi.core.dimthread.DimThreadCore.MANAGER.removeLoop(world);
+            }
+        }
+
+        @SubscribeEvent
         public static void onRegisterCommands(RegisterCommandsEvent event) {
             MasterCommand.register(event.getDispatcher());
         }

@@ -3,11 +3,22 @@ package dev.modzuozhi.command;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
 import dev.modzuozhi.ModZuozhi;
+import dev.modzuozhi.core.dimthread.TickSample;
+import net.minecraft.ChatFormatting;
+import net.minecraft.server.level.ServerPlayer;
+import dev.modzuozhi.core.dimthread.ChunkPrefetcher;
+import dev.modzuozhi.core.dimthread.PerfStats;
 import dev.modzuozhi.core.dimthread.DimThreadCore;
 import dev.modzuozhi.core.dimthread.EntityTickParallel;
 import dev.modzuozhi.core.dimthread.FaultGuard;
 import dev.modzuozhi.core.dimthread.FineGrainScheduler;
 import dev.modzuozhi.core.dimthread.ShardGate;
+import dev.modzuozhi.core.dimthread.ChunkDriver;
+import dev.modzuozhi.core.dimthread.ChunkMaintenance;
+import dev.modzuozhi.core.dimthread.ChunkUnloadOffload;
+import dev.modzuozhi.core.dimthread.FullChunkConversion;
+import dev.modzuozhi.core.dimthread.TerrainCompute;
+import dev.modzuozhi.core.dimthread.TerrainScheduler;
 import dev.modzuozhi.core.dimthread.TpsTracker;
 import dev.modzuozhi.core.filter.SerDesFilter;
 import net.minecraft.commands.CommandSourceStack;
@@ -35,45 +46,118 @@ public final class MasterCommand {
     }
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+        dispatcher.register(literal("drsample").requires(source -> source.hasPermission(2))
+                .executes(MasterCommand::sample));
         dispatcher.register(
                 literal("dimensionalripper")
                         .then(literal("status").executes(MasterCommand::status))
-                        .then(literal("fine")
+                        .then(literal("prefetch").requires(source -> source.hasPermission(2))
+                                .then(literal("on").executes(ctx -> prefetch(ctx,true)))
+                                .then(literal("off").executes(ctx -> prefetch(ctx,false))))
+                        .then(literal("trackingcache").requires(source -> source.hasPermission(2))
+                                .then(literal("on").executes(ctx -> tracking(ctx,true)))
+                                .then(literal("off").executes(ctx -> tracking(ctx,false))))
+                        .then(literal("perf").requires(source -> source.hasPermission(2))
+                                .executes(ctx -> perf(ctx, "show"))
+                                .then(literal("on").executes(ctx -> perf(ctx, "on")))
+                                .then(literal("off").executes(ctx -> perf(ctx, "off")))
+                                .then(literal("reset").executes(ctx -> perf(ctx, "reset"))))
+                        .then(literal("fine").requires(source -> source.hasPermission(2))
                                 .then(literal("on").executes(ctx -> setFine(ctx, true)))
                                 .then(literal("off").executes(ctx -> setFine(ctx, false)))
                                 .then(literal("sharded")
                                         .then(literal("on").executes(ctx -> setSharded(ctx, true)))
                                         .then(literal("off").executes(ctx -> setSharded(ctx, false)))))
-                        .then(literal("nocollide")
+                        .then(literal("nocollide").requires(source -> source.hasPermission(2))
                                 .then(literal("on").executes(ctx -> setNoCollide(ctx, true)))
                                 .then(literal("off").executes(ctx -> setNoCollide(ctx, false))))
-                        .then(literal("tewhitelist")
+                        .then(literal("tewhitelist").requires(source -> source.hasPermission(2))
                                 .then(net.minecraft.commands.Commands.argument("type", net.minecraft.commands.arguments.ResourceLocationArgument.id())
                                         .executes(MasterCommand::teWhitelist)))
-                        .then(literal("teunwhitelist")
+                        .then(literal("teunwhitelist").requires(source -> source.hasPermission(2))
                                 .then(net.minecraft.commands.Commands.argument("type", net.minecraft.commands.arguments.ResourceLocationArgument.id())
-                                        .executes(MasterCommand::teUnwhitelist))));
+                                        .executes(MasterCommand::teUnwhitelist)))
+                        .then(literal("terrain").requires(source -> source.hasPermission(2))
+                                .executes(MasterCommand::terrain)
+                                .then(literal("reset").executes(MasterCommand::terrainReset))));
+    }
+
+    private static int tracking(CommandContext<CommandSourceStack> ctx, boolean value) {
+        PerfStats.trackingCache = value;
+        ctx.getSource().sendSuccess(() -> Component.literal("移动追踪快照已" + (value ? "开启" : "关闭")), false);
+        return 1;
+    }
+
+    private static int prefetch(CommandContext<CommandSourceStack> ctx, boolean value) {
+        ChunkPrefetcher.ENABLED = value;
+        ctx.getSource().sendSuccess(() -> Component.literal("额外区块预取已" + (value ? "开启" : "关闭")), false);
+        return 1;
+    }
+
+    private static int sample(CommandContext<CommandSourceStack> ctx) {
+        var source = ctx.getSource();
+        var server = source.getServer();
+        var id = source.getEntity() instanceof ServerPlayer player ? player.getUUID() : null;
+        var keys = new java.util.ArrayList<ResourceKey<Level>>();
+        for (ServerLevel level : server.getAllLevels()) keys.add(level.dimension());
+        String settings = "trackingCache " + (PerfStats.trackingCache ? "ON" : "OFF")
+                + "    prefetch " + (ChunkPrefetcher.ENABLED ? "ON" : "OFF");
+        String message = TickSample.start(keys, settings, report -> {
+            ModZuozhi.LOGGER.info("Tick 采样报告 {} {}", report.folder(), report.warning());
+            if (!server.isRunning()) return;
+            server.execute(() -> {
+                var recipient = id == null ? null : server.getPlayerList().getPlayer(id);
+                if (id != null && recipient == null) return;
+                java.util.function.Consumer<Component> send = line -> {
+                    if (recipient != null) recipient.sendSystemMessage(line);
+                    else server.sendSystemMessage(line);
+                };
+                send.accept(Component.literal(String.format(java.util.Locale.ROOT,
+                        "全维度 %.1f 秒  |  TPS  ·  平均工作 ms/拍",report.seconds())).withStyle(ChatFormatting.GOLD));
+                double max = Math.max(50,report.rows().stream().mapToDouble(TickSample.Row::ms).max().orElse(0));
+                for (var row : report.rows()) {
+                    if (row.ticks() == 0) {
+                        send.accept(Component.literal(row.label()+"  暂无样本").withStyle(ChatFormatting.GRAY));
+                        continue;
+                    }
+                    int bars = Math.max(1,(int)Math.round(14*row.ms()/max));
+                    send.accept(Component.literal(row.label()+"  ")
+                            .append(Component.literal("|".repeat(bars))
+                                    .withStyle(row.ms()>50 ? ChatFormatting.RED : ChatFormatting.GREEN))
+                            .append(String.format(java.util.Locale.ROOT,"  %.1f TPS  %.2f ms",row.tps(),row.ms())));
+                }
+                if (report.folder()!=null) send.accept(Component.literal("服务端目录 " + report.folder()));
+                if (!report.warning().isEmpty()) send.accept(Component.literal("报告导出不完整，请查看服务端日志"));
+            });
+        });
+        source.sendSuccess(() -> Component.literal(message), false);
+        return 1;
+    }
+
+    private static int perf(CommandContext<CommandSourceStack> ctx, String op) {
+        String message = PerfStats.command(op) + "\n额外预取=" + (ChunkPrefetcher.ENABLED ? "开" : "关")
+                + "，移动追踪快照=" + (PerfStats.trackingCache ? "开" : "关") + "，" + PerfStats.forWorld(ctx.getSource().getLevel().dimension());
+        ctx.getSource().sendSuccess(() -> Component.literal(message), false);
+        return 1;
     }
 
     private static int setFine(CommandContext<CommandSourceStack> ctx, boolean enabled) {
-        if (enabled && !ModZuozhi.isEnabled()) {
-            // 全局关闭时单独开细粒度没有意义（维度 loop 已停、并行入口被 isActive 拦截），
-            // 还会留下"全局关但细粒度开"的不一致状态。这里自动恢复全局开启，下一 tick
-            // 主线程会重新拉起维度 loop（killAllLoops 已清空 loops map，computeIfAbsent 重建）。
-            ModZuozhi.ENABLED = true;
-            ctx.getSource().sendSuccess(() ->
-                    Component.literal("全局此前已关闭，已随细粒度一并恢复为开启"), false);
-            ModZuozhi.LOGGER.info("[ModZuozhi] 全局随 /dimensionalripper fine on 自动恢复为开启");
+        if (!ctx.getSource().getServer().isSameThread() || !DimThreadCore.MANAGER.freeze(5000L)) {
+            ctx.getSource().sendFailure(Component.literal("维度尚未空闲，未切换并行模式"));
+            return 0;
         }
-        FineGrainScheduler.setEnabled(enabled);
-        if (!enabled) {
-            // 关闭细粒度后必须先排空 SUB_POOL 残留子任务：此时维度 loop 已退化为串行 tick，
-            // 残留实体子任务会与它并发改 EntitySection（靠 isLockDisabled 的残留保护仍持锁互斥，
-            // 见 EntityTickParallel），等排空后锁才回落到零开销纯串行。
-            FineGrainScheduler.awaitIdle(5000L);
-        }
-        if (enabled) {
-            FaultGuard.reset();
+        try {
+            if (enabled && FaultGuard.pending()) {
+                ctx.getSource().sendFailure(Component.literal("正在等待故障回退，暂不能重启"));
+                return 0;
+            }
+            if (enabled) {
+                FaultGuard.reset();
+                ModZuozhi.ENABLED = true;
+            }
+            FineGrainScheduler.setEnabled(enabled);
+        } finally {
+            DimThreadCore.MANAGER.thaw();
         }
         ctx.getSource().sendSuccess(() ->
                 Component.literal("细粒度并行已" + (enabled ? "开启" : "关闭")), false);
@@ -116,6 +200,25 @@ public final class MasterCommand {
         return 1;
     }
 
+    private static int terrain(CommandContext<CommandSourceStack> ctx) {
+        String msg = ChunkDriver.report() + "\n" + TerrainScheduler.report() + "\n"
+                + FullChunkConversion.report() + "\n" + ChunkUnloadOffload.report() + "\n"
+                + ChunkMaintenance.report() + "\n" + TerrainCompute.report();
+        ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+        return 1;
+    }
+
+    private static int terrainReset(CommandContext<CommandSourceStack> ctx) {
+        ChunkDriver.reset();
+        TerrainScheduler.reset();
+        FullChunkConversion.reset();
+        ChunkUnloadOffload.reset();
+        ChunkMaintenance.reset();
+        TerrainCompute.reset();
+        ctx.getSource().sendSuccess(() -> Component.literal("地形调度与阶段并行统计已重置"), false);
+        return 1;
+    }
+
     private static int status(CommandContext<CommandSourceStack> ctx) {
         String fine = FineGrainScheduler.isEnabled() ? "开启" : "关闭";
         String noCollide = ModZuozhi.MOB_COLLISION_OFF ? "开启" : "关闭";
@@ -132,17 +235,20 @@ public final class MasterCommand {
         boolean active = DimThreadCore.MANAGER.isActive(level.getServer());
         double mainTps = TpsTracker.tps();
         String tpsText = active
-                ? String.format("TPS：%.1f（主线程 %.1f）", TpsTracker.tps(dimension), mainTps)
+                ? String.format("TPS：%.1f（主线程 %.1f），工作 MSPT：%.2f，维度内并行：%s",
+                        TpsTracker.tps(dimension), mainTps, TpsTracker.mspt(dimension),
+                        FaultGuard.allows(dimension) && FineGrainScheduler.isEnabled() ? "开" : "关")
                 : String.format("TPS：%.1f（原版串行）", mainTps);
 
         String msg = String.format(
                 "modzuozhi 状态：细粒度=%s%s，分片并行=%s，禁碰撞=%s，故障原因：%s\n"
-                        + "当前维度：%s，%s，掉拍分片累计：实体 %d / TE %d / 区块环境 %d",
+                        + "当前维度：%s，%s，掉拍分片累计：实体 %d / TE %d / 区块环境 %d\n进程累计完成子任务 %d，批处理实体成功 Tick %d，排队或执行中 %d",
                 fine, fineMark,
                 EntityTickParallel.isSharded() ? "开启" : "关闭",
                 noCollide, reason,
                 dimensionName(dimension), tpsText,
-                EntityTickParallel.missedShards(), ShardGate.teMissed(), ShardGate.chunkMissed());
+                EntityTickParallel.missedShards(), ShardGate.teMissed(), ShardGate.chunkMissed(),
+                FineGrainScheduler.completed(), EntityTickParallel.ticked(), FineGrainScheduler.activeSubTasks());
         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return 1;
     }

@@ -3,6 +3,15 @@ package dev.modzuozhi.mixin;
 import dev.modzuozhi.core.collection.Int2ObjectConcurrentHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.server.level.ChunkMap;
+import it.unimi.dsi.fastutil.objects.ObjectCollection;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import org.spongepowered.asm.mixin.injection.At;
+import dev.modzuozhi.core.dimthread.PerfStats;
+import dev.modzuozhi.core.dimthread.GridView;
+import dev.modzuozhi.core.dimthread.MoveGrid;
+import net.minecraft.server.level.ServerPlayer;
+import dev.modzuozhi.core.dimthread.PlayerPacketQueue;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -35,4 +44,36 @@ public abstract class ChunkMapEntityMapMixin {
     @Final
     @Mutable
     private final Int2ObjectMap<?> entityMap = new Int2ObjectConcurrentHashMap<>();
+
+    @org.spongepowered.asm.mixin.Unique private final MoveGrid.Admission modzuozhi$admission=new MoveGrid.Admission();
+    // Narrow scope: read-only entity enumeration during player movement only.
+    @WrapOperation(method = "move", at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;values()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"),
+            require = 0)
+    private ObjectCollection<?> modzuozhi_trackingValues(Int2ObjectMap<?> map, Operation<ObjectCollection<?>> original, ServerPlayer viewer) {
+        ObjectCollection<?> live = original.call(map);
+        if (map != this.entityMap || !PlayerPacketQueue.isExecuting()) return live;
+        var stats = PerfStats.owner();
+        if (stats != null) stats.scans.increment();
+        if (PerfStats.trackingCache && map instanceof Int2ObjectConcurrentHashMap<?> tracked && tracked.ownsView(live)) {
+            var view = tracked.trackingSnapshot(stats);
+            if (view != null) {
+                if(MoveGrid.ENABLED && view.size()>=64 && viewer.connection!=null){
+                    long now=System.nanoTime();
+                    if(!modzuozhi$admission.allow(now))return view;
+                    MoveGrid grid=MoveGrid.acquire(view,view);
+                    if(!grid.active()){modzuozhi$admission.noGrid(now);return view;}
+                    var selected=grid.select(viewer,viewer.connection,viewer.getX(),viewer.getZ());
+                    if(selected!=null){
+                        int retained=selected.cardinality();
+                        if(!modzuozhi$admission.useful(view.size(),retained,now))return view;
+                        if(stats!=null)stats.indexSkipped.add(view.size()-retained);
+                        return new GridView(grid,selected);
+                    }
+                }
+                return view;
+            }
+        }
+        return live;
+    }
 }

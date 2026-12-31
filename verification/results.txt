@@ -1,0 +1,166 @@
+PASS simulated 60s idle pump 4805 -> 1207 extra empty unload passes 1801 -> 60
+PASS demand overrides empty unload throttle, pressure restores short timer and idle guard expires
+PASS 60s simulated idle scheduling including tick deadlines: 4805 vs 30000, scan decisions 1200, immediate demand
+PASS no speculative body work before consumer proof, bounded retries and recovery
+PASS dense grid cooldown, expiry and high yield queries
+PASS dense tracker precheck sampling and recovery
+PASS overloaded send backoff and FULL priority recovery
+PASS demand-only progress, nested rejection and 1.25 ms/50 ms replenishment
+PASS registration cap, pause, unload and mailbox fallback 500/500
+PASS 10000 registration races exactly once and failed enqueue cancellation
+PASS 4096 FIFO packets, 128 cuts, no reentrant drain or leaked packet scope
+PASS simulated 50/125/200/500ms packet bursts, first eligible checkpoint 6.4ms (not game latency)
+PASS stale promotion before and after dispatch, downgrade, replacement, unloaded result
+PASS dependency fence, refcount underflow protection
+PASS 10000 request retirement vs completion races, no orphaned claims
+PASS section-before-body, worker identity, registry and connection mismatch, failure fallback
+PASS immutable view key, collision, negative coordinates
+PASS owner pump 10000 FIFO entries, 1251 full checks, 8750 direct, empty recheck, fallback
+PASS 500000 distance tests, far=465549, exact boundary and NaN
+PASS spread grid candidates 1429/262144, prior link, reconnect, cell edge, dense fallback
+PASS 160000 holder transitions, 2028 ceiling and reuse combinations
+PASS 4097 queued frames without blocking the event loop
+PASS 1500 reverse completions with flushes, failed head, close and late completion
+PASS packet reservation, rejected capture, saturation and worker failure
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS simulated 60s idle pump 4805 -> 1207 extra empty unload passes 1801 -> 60
+PASS demand overrides empty unload throttle, pressure restores short timer and idle guard expires
+PASS 60s simulated idle scheduling including tick deadlines: 4805 vs 30000, scan decisions 1200, immediate demand
+PASS no speculative body work before consumer proof, bounded retries and recovery
+PASS dense grid cooldown, expiry and high yield queries
+PASS dense tracker precheck sampling and recovery
+PASS overloaded send backoff and FULL priority recovery
+PASS demand-only progress, nested rejection and 1.25 ms/50 ms replenishment
+PASS registration cap, pause, unload and mailbox fallback 500/500
+PASS 10000 registration races exactly once and failed enqueue cancellation
+PASS 4096 FIFO packets, 128 cuts, no reentrant drain or leaked packet scope
+PASS simulated 50/125/200/500ms packet bursts, first eligible checkpoint 6.4ms (not game latency)
+PASS stale promotion before and after dispatch, downgrade, replacement, unloaded result
+PASS dependency fence, refcount underflow protection
+PASS 10000 request retirement vs completion races, no orphaned claims
+PASS section-before-body, worker identity, registry and connection mismatch, failure fallback
+PASS immutable view key, collision, negative coordinates
+PASS owner pump 10000 FIFO entries, 1251 full checks, 8750 direct, empty recheck, fallback
+PASS 500000 distance tests, far=465549, exact boundary and NaN
+PASS spread grid candidates 1429/262144, prior link, reconnect, cell edge, dense fallback
+PASS 160000 holder transitions, 2028 ceiling and reuse combinations
+PASS 4097 queued frames without blocking the event loop
+PASS 1500 reverse completions with flushes, failed head, close and late completion
+PASS packet reservation, rejected capture, saturation and worker failure
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS simulated 60s idle pump 4805 -> 1207 extra empty unload passes 1801 -> 60
+PASS demand overrides empty unload throttle, pressure restores short timer and idle guard expires
+PASS 60s simulated idle scheduling including tick deadlines: 4805 vs 30000, scan decisions 1200, immediate demand
+PASS no speculative body work before consumer proof, bounded retries and recovery
+PASS dense grid cooldown, expiry and high yield queries
+PASS dense tracker precheck sampling and recovery
+PASS overloaded send backoff and FULL priority recovery
+PASS demand-only progress, nested rejection and 1.25 ms/50 ms replenishment
+PASS registration cap, pause, unload and mailbox fallback 500/500
+PASS 10000 registration races exactly once and failed enqueue cancellation
+PASS 4096 FIFO packets, 128 cuts, no reentrant drain or leaked packet scope
+PASS simulated 50/125/200/500ms packet bursts, first eligible checkpoint 6.4ms (not game latency)
+PASS stale promotion before and after dispatch, downgrade, replacement, unloaded result
+PASS dependency fence, refcount underflow protection
+PASS 10000 request retirement vs completion races, no orphaned claims
+PASS section-before-body, worker identity, registry and connection mismatch, failure fallback
+PASS immutable view key, collision, negative coordinates
+PASS owner pump 10000 FIFO entries, 1251 full checks, 8750 direct, empty recheck, fallback
+PASS 500000 distance tests, far=465549, exact boundary and NaN
+PASS spread grid candidates 1429/262144, prior link, reconnect, cell edge, dense fallback
+PASS 160000 holder transitions, 2028 ceiling and reuse combinations
+PASS 4097 queued frames without blocking the event loop
+PASS 1500 reverse completions with flushes, failed head, close and late completion
+PASS packet reservation, rejected capture, saturation and worker failure
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+Synthetic scheduler 20000 jobs x2, min/median/max ms=18.917744/26.969972/98.553209
+PASS stall probe captured once across consecutive checks
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 9.026 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 43.244 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 45.807 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 10.356 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 9.809 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 54.490 ms, FIFO and independent progress
+PASS 22 hook sources on fixtures, default and opt-in plugin gates
+PASS checkpoint integration guards, registration and send enabled=false priority=false
+PASS checkpoint integration guards, registration and send enabled=true priority=true
+PASS checkpoint integration guards, registration and send enabled=true priority=false
+PASS production processSlice, tick/packets, mailbox, generation, pressure, main wait, send, FULL, coalescing=true
+PASS production idle delay and send loop, gate contention, partial round and retry, backoff=true
+PASS production processSlice, tick/packets, mailbox, generation, pressure, main wait, send, FULL, coalescing=false
+PASS production idle delay and send loop, gate contention, partial round and retry, backoff=false
+PASS production processSlice, tick/packets, mailbox, generation, pressure, main wait, send, FULL, coalescing=false
+PASS production idle delay and send loop, gate contention, partial round and retry, backoff=true
+PASS three concurrent worlds, 32/33/128/129 boundaries, slot reuse and owner commits
+PASS policy, callbacks, removal, fixed/sharded switching and 10000 entities, adaptive=true
+PASS three concurrent worlds, 32/33/128/129 boundaries, slot reuse and owner commits
+PASS policy, callbacks, removal, fixed/sharded switching and 10000 entities, adaptive=false
+PASS synthetic n=87 ticks=3000 jobs=272 median=6.41 us p95=79.63 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=1134.08 us p95=3694.35 us
+PASS synthetic n=87 ticks=3000 jobs=2700 median=8.35 us p95=989.76 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=2000.28 us p95=4754.87 us
+PASS synthetic n=87 ticks=3000 jobs=180 median=8.57 us p95=75.92 us
+PASS synthetic n=10000 ticks=500 jobs=2696 median=875.34 us p95=2131.26 us

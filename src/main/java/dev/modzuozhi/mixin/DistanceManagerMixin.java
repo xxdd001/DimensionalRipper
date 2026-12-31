@@ -2,14 +2,28 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import dev.modzuozhi.core.dimthread.ChunkDriver;
 import dev.modzuozhi.core.dimthread.DistanceManagerLock;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.Ticket;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.util.thread.ProcessorHandle;
 import net.minecraft.world.level.ChunkPos;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 /**
  * {@code DistanceManager}（区块 ticket 调度）并发保护。
@@ -20,52 +34,143 @@ import org.spongepowered.asm.mixin.Mixin;
  * {@code DistanceManager}，两者并发导致内部 {@code SortedArraySet.first()} 读到空集等
  * NPE 竞态。
  * <p>
- * 这里的锁覆盖所有 ticket 写操作，使「维度侧 getChunk 的 ticket 修改」与「主线程玩家的
- * ticket 变更」互斥，从根上消除 DistanceManager 并发竞态。ticket 操作不频繁，串行化代价低。
+ * 这里的锁覆盖所有 ticket 写操作、tracker 读操作与 runAllUpdates，使「维度侧 getChunk 的
+ * ticket 修改」「玩家 ticket 变更」「独立 {@link ChunkDriver} 距离传播」全部互斥。
+ * <p>
+ * 另外把玩家 ticket 节流器的执行器替换为 {@link ChunkDriver.TicketExecutor}：
+ * 驱动激活时 ticket 变更在持锁状态下直接执行，不再排到维度线程的 mainThreadProcessor 队列，
+ * 从而玩家移动产生的新区块需求不依赖维度 tick 的 poll 频率。
  */
 @Mixin(DistanceManager.class)
-public class DistanceManagerMixin {
-    /** 统一使用 {@link DistanceManagerLock#LOCK}，保证与 EntityCallbacks 回调的全局加锁顺序一致。 */
-    private static final java.util.concurrent.locks.ReentrantLock LOCK = DistanceManagerLock.LOCK;
+public class DistanceManagerMixin implements DistanceManagerLock.Owner {
+    @Unique private final DistanceManagerLock modzuozhi_guard = DistanceManagerLock.create();
+    @Unique private Executor modzuozhi_ticketExecutor;
 
-    @WrapMethod(method = "addTicket")
-    private void modzuozhi_lockAddTicket(long chunkPos, Ticket<?> ticket, Operation<Void> original) {
-        LOCK.lock();
-        try {
-            original.call(chunkPos, ticket);
-        } finally {
-            LOCK.unlock();
+    @Shadow @Final @Mutable private Executor mainThreadExecutor;
+
+    @Override
+    public DistanceManagerLock modzuozhi_distanceLock() {
+        return modzuozhi_guard;
+    }
+
+    @WrapOperation(method = "<init>",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/util/thread/ProcessorHandle;of(Ljava/lang/String;Ljava/util/function/Consumer;)Lnet/minecraft/util/thread/ProcessorHandle;"))
+    @SuppressWarnings("unchecked")
+    private ProcessorHandle<Runnable> modzuozhi_wrapTicketHandle(
+            String name, Consumer<Runnable> executor, Operation<ProcessorHandle<Runnable>> original) {
+        DistanceManager self = (DistanceManager) (Object) this;
+        ChunkDriver.TicketExecutor wrapped = new ChunkDriver.TicketExecutor(self, executor::accept);
+        this.modzuozhi_ticketExecutor = wrapped;
+        return original.call(name, (Consumer<Runnable>) wrapped::execute);
+    }
+
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void modzuozhi_installTicketExecutor(CallbackInfo ci) {
+        Executor wrapped = this.modzuozhi_ticketExecutor;
+        if (wrapped == null) {
+            wrapped = new ChunkDriver.TicketExecutor((DistanceManager) (Object) this, this.mainThreadExecutor);
+        }
+        this.mainThreadExecutor = wrapped;
+    }
+
+    /** 嵌套调用（如 addRegionTicket → addTicket）只在最外层锁释放后唤醒一次驱动。 */
+    private void modzuozhi_wake() {
+        if (!DistanceManagerLock.held()) {
+            ChunkDriver.wake((DistanceManager) (Object) this);
         }
     }
 
-    @WrapMethod(method = "removeTicket")
-    private void modzuozhi_lockRemoveTicket(long chunkPos, Ticket<?> ticket, Operation<Void> original) {
-        LOCK.lock();
+    @WrapMethod(method = "addTicket(JLnet/minecraft/server/level/Ticket;)V")
+    private void modzuozhi_lockAddTicket(long chunkPos, Ticket<?> ticket, Operation<Void> original) {
+        modzuozhi_guard.lock();
         try {
             original.call(chunkPos, ticket);
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "removeTicket(JLnet/minecraft/server/level/Ticket;)V")
+    private void modzuozhi_lockRemoveTicket(long chunkPos, Ticket<?> ticket, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(chunkPos, ticket);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "addTicket(Lnet/minecraft/server/level/TicketType;Lnet/minecraft/world/level/ChunkPos;ILjava/lang/Object;)V")
+    private void modzuozhi_lockAddTicketTyped(
+            TicketType<?> type, ChunkPos pos, int level, Object key, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(type, pos, level, key);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "removeTicket(Lnet/minecraft/server/level/TicketType;Lnet/minecraft/world/level/ChunkPos;ILjava/lang/Object;)V")
+    private void modzuozhi_lockRemoveTicketTyped(
+            TicketType<?> type, ChunkPos pos, int level, Object key, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(type, pos, level, key);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "addRegionTicket")
+    private void modzuozhi_lockAddRegionTicket(
+            TicketType<?> type, ChunkPos pos, int level, Object key, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(type, pos, level, key);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "removeRegionTicket")
+    private void modzuozhi_lockRemoveRegionTicket(
+            TicketType<?> type, ChunkPos pos, int level, Object key, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(type, pos, level, key);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
     }
 
     @WrapMethod(method = "updateChunkForced")
     private void modzuozhi_lockUpdateChunkForced(ChunkPos pos, boolean add, Operation<Void> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             original.call(pos, add);
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
+        modzuozhi_wake();
     }
 
     @WrapMethod(method = "removeTicketsOnClosing")
     private void modzuozhi_lockRemoveTicketsOnClosing(Operation<Void> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             original.call();
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
+        modzuozhi_wake();
     }
 
     /**
@@ -76,43 +181,127 @@ public class DistanceManagerMixin {
      */
     @WrapMethod(method = "runAllUpdates")
     private boolean modzuozhi_lockRunAllUpdates(ChunkMap chunkMap, Operation<Boolean> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             return original.call(chunkMap);
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
     }
 
     /** {@code purgeStaleTickets} 无锁遍历 + 修改 {@code tickets}，与主线程 ticket 写并发时需要串行化。 */
     @WrapMethod(method = "purgeStaleTickets")
     private void modzuozhi_lockPurgeStaleTickets(Operation<Void> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             original.call();
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
+        modzuozhi_wake();
     }
 
     /** 玩家登录/跨维度在 worker 或主线程改 {@code playersPerChunk}，与 runAllUpdates 并发时串行化。 */
     @WrapMethod(method = "addPlayer")
     private void modzuozhi_lockAddPlayer(SectionPos pos, ServerPlayer player, Operation<Void> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             original.call(pos, player);
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
         }
+        // The outer ChunkMap mutation still holds the reentrant distance lock.
+        // Signal now; the driver acquires the same lock before reading the final state.
+        if (ChunkDriver.FAST_PLAYER_WAKE) ChunkDriver.wake((DistanceManager)(Object)this);
+        else modzuozhi_wake();
     }
 
     @WrapMethod(method = "removePlayer")
     private void modzuozhi_lockRemovePlayer(SectionPos pos, ServerPlayer player, Operation<Void> original) {
-        LOCK.lock();
+        modzuozhi_guard.lock();
         try {
             original.call(pos, player);
         } finally {
-            LOCK.unlock();
+            modzuozhi_guard.unlock();
+        }
+        // The outer ChunkMap mutation still holds the reentrant distance lock.
+        // Signal now; the driver acquires the same lock before reading the final state.
+        if (ChunkDriver.FAST_PLAYER_WAKE) ChunkDriver.wake((DistanceManager)(Object)this);
+        else modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "updatePlayerTickets")
+    private void modzuozhi_lockUpdatePlayerTickets(int viewDistance, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(viewDistance);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        // The outer ChunkMap mutation still holds the reentrant distance lock.
+        // Signal now; the driver acquires the same lock before reading the final state.
+        if (ChunkDriver.FAST_PLAYER_WAKE) ChunkDriver.wake((DistanceManager)(Object)this);
+        else modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "updateSimulationDistance")
+    private void modzuozhi_lockUpdateSimulationDistance(int simulationDistance, Operation<Void> original) {
+        modzuozhi_guard.lock();
+        try {
+            original.call(simulationDistance);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+        modzuozhi_wake();
+    }
+
+    @WrapMethod(method = "getNaturalSpawnChunkCount")
+    private int modzuozhi_lockNaturalSpawnCount(Operation<Integer> original) {
+        modzuozhi_guard.lock();
+        try {
+            return original.call();
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+    }
+
+    @WrapMethod(method = "hasPlayersNearby")
+    private boolean modzuozhi_lockHasPlayersNearby(long pos, Operation<Boolean> original) {
+        modzuozhi_guard.lock();
+        try {
+            return original.call(pos);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+    }
+
+    @WrapMethod(method = "inEntityTickingRange")
+    private boolean modzuozhi_lockInEntityTickingRange(long pos, Operation<Boolean> original) {
+        modzuozhi_guard.lock();
+        try {
+            return original.call(pos);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+    }
+
+    @WrapMethod(method = "inBlockTickingRange")
+    private boolean modzuozhi_lockInBlockTickingRange(long pos, Operation<Boolean> original) {
+        modzuozhi_guard.lock();
+        try {
+            return original.call(pos);
+        } finally {
+            modzuozhi_guard.unlock();
+        }
+    }
+
+    @WrapMethod(method = "hasTickets")
+    private boolean modzuozhi_lockHasTickets(Operation<Boolean> original) {
+        modzuozhi_guard.lock();
+        try {
+            return original.call();
+        } finally {
+            modzuozhi_guard.unlock();
         }
     }
 }

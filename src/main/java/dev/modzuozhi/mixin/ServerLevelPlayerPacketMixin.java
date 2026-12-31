@@ -41,7 +41,8 @@ public abstract class ServerLevelPlayerPacketMixin implements IPlayerPacketQueue
      *  避免指令在高负载（实体多/地形慢）时被饿死到 level.tick 结束才执行（仅全局开启时）。 */
     @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("HEAD"))
     private void modzuozhi_drainPlayerPackets(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        if (ModZuozhi.isEnabled()) {
+        // Managed loops already service this queue before the level tick.
+        if (ModZuozhi.isEnabled() && !dev.modzuozhi.core.dimthread.DimThreadCore.owns(Thread.currentThread())) {
             this.modzuozhi_playerPacketQueue.drain();
         }
     }

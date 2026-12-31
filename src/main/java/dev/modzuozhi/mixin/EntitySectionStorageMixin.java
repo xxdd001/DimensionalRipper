@@ -9,6 +9,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongSortedSet;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
+import net.minecraft.world.level.entity.Visibility;
 import net.minecraft.world.level.entity.EntitySectionStorage;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -61,6 +62,8 @@ public abstract class EntitySectionStorageMixin<T extends EntityAccess> {
     @WrapMethod(method = "createSection")
     private EntitySection modzuozhi_createSection(long sectionKey, Operation<EntitySection> original) {
         EntitySection section = original.call(sectionKey);
+        // Last resort before publication if another visibility provider returned null.
+        if (section.getStatus() == null) section.updateChunkStatus(Visibility.HIDDEN);
         ((ISectionKeyAccessor) (Object) section).modzuozhi_setSectionKey(sectionKey);
         return section;
     }

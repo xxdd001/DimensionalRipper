@@ -17,7 +17,7 @@ import java.util.function.Consumer;
 
 /**
  * 第4步：实体 tick 并行——在 {@code ServerLevel.tick} 的 {@code entityTickList.forEach} 前后
- * 建立/收口实体子任务屏障（借鉴 MCMT 思路，写我们自己的实现）。
+ * 收集实体并按批量选择执行方式（借鉴 MCMT 思路，写我们自己的实现）。
  * <p>
  * 原版实体循环（{@code entityTickList.forEach(lambda)}) 的每实体处理：isRemoved 检查 →
  * checkDespawn → 载具处理 → {@code guardEntityTick(tickNonPassenger, entity)}。其中除
@@ -25,10 +25,10 @@ import java.util.function.Consumer;
  * {@code tick} 是真正的重负载，适合并行。
  * <p>
  * 由于 {@code guardEntityTick} 调用位于 lambda 内部（合成方法，无法稳定引用），本 mixin 用
- * {@code @WrapOperation} 包住整个 {@code forEach} 调用：进入前建立 ThreadLocal 屏障
+ * {@code @WrapOperation} 包住整个 {@code forEach} 调用：进入前打开 ThreadLocal 收集窗口
  * （{@link EntityTickParallel#begin()}），离开时（finally）收口等待全部实体子任务完成
  * （{@link EntityTickParallel#end()}）。真正的实体 tick 由 {@link EntityTickParallelMixin}
- * 在 {@code guardEntityTick} 处读取该屏障并提交并行。
+ * 在 {@code guardEntityTick} 处按收集窗口提交实体。
  * <p>
  * 仅在 {@code /dimensionalripper fine on} 且维度并行激活、当前线程为维度 worker 时生效；
  * 关闭时完全退化为原版串行（零开销）。
@@ -47,17 +47,20 @@ public abstract class ServerLevelEntityTickMixin {
         }
         MinecraftServer server = ((ServerLevel) (Object) this).getServer();
         return server != null
+                && dev.modzuozhi.core.dimthread.FaultGuard.allows(((ServerLevel) (Object) this).dimension())
                 && DimThreadCore.MANAGER.isActive(server)
                 && DimThreadCore.owns(Thread.currentThread());
     }
 
     /**
-     * 包住整个实体 tick 循环：进入前建立实体子任务屏障，离开时（含异常）收口等待完成。
+     * 包住整个实体 tick 循环：进入前打开实体收集窗口，离开时（含异常）收口等待完成。
      */
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void modzuozhi_entityLoop(EntityTickList list, Consumer<Entity> consumer, Operation<Void> original) {
+        var stats = dev.modzuozhi.core.dimthread.PerfStats.owner();
+        long start = stats == null ? 0 : System.nanoTime();
         boolean parallel = modzuozhi_entityShouldParallel();
         if (parallel) {
             EntityTickParallel.begin();
@@ -68,6 +71,7 @@ public abstract class ServerLevelEntityTickMixin {
             if (parallel) {
                 EntityTickParallel.end();
             }
+            if (stats != null) stats.entityNs.add(System.nanoTime() - start);
         }
     }
 }

@@ -1,0 +1,20 @@
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+Synthetic scheduler 20000 jobs x2, min/median/max ms=20.293626/35.250029/60.74048
+PASS stall probe captured once across consecutive checks

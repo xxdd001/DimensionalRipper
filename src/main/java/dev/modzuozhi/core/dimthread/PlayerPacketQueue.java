@@ -20,34 +20,42 @@ public final class PlayerPacketQueue {
     private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
 
     /** 投递一个待处理的玩家包任务（任意线程安全）。 */
-    public void offer(Runnable task) {
+    private final java.util.concurrent.atomic.AtomicBoolean signalled = new java.util.concurrent.atomic.AtomicBoolean();
+
+    // Publish before signalling. The consumer clears the flag before polling.
+    public void offer(Runnable task) { tasks.add(task); }
+
+    public boolean offerAndSignal(Runnable task) {
         tasks.add(task);
+        return signalled.compareAndSet(false, true);
     }
 
-    /**
-     * 串行执行并清空队列（仅本维度 tick 线程调用）。
-     * <p>
-     * 执行期间设置 {@link #EXECUTING} 标记：玩家包 handle（如
-     * {@code ServerGamePacketListenerImpl.handleMovePlayer}）开头会再次调用
-     * {@code PacketUtils.ensureRunningOnSameThread}，此时应<b>直接通过</b>（等价原版
-     * "已在正确线程"），否则会把包再次投回队列造成无限循环。
-     */
-    public void drain() {
-        Runnable task;
-        while ((task = tasks.poll()) != null) {
-            EXECUTING.set(Boolean.TRUE);
-            try {
-                task.run();
-            } catch (Throwable t) {
-                // 包任务异常不应中断维度 tick 收口；记录后继续处理剩余包
-                DimThreadCore.LOGGER.warn("[PlayerPacketQueue] 玩家包处理异常", t);
-            } finally {
-                EXECUTING.remove();
-            }
+    public void drain() { drainBatch(Integer.MAX_VALUE); }
+
+    int drainBatch(int limit) { return drainBatch(limit,null); }
+
+    int drainBatch(int limit,java.util.function.BooleanSupplier yield) {
+        if (isExecuting()) return 0;
+        signalled.set(false);
+        Runnable task = tasks.poll();
+        if (task == null) return 0;
+        int count = 0;
+        EXECUTING.set(Boolean.TRUE);
+        try {
+            do {
+                try { task.run(); }
+                catch (Throwable t) { DimThreadCore.LOGGER.warn("[PlayerPacketQueue] 玩家包处理异常", t); }
+                count++;
+                // No callback while a packet executes. Revoke its tracking snapshot before yielding.
+                if(yield!=null && (count&31)==0 && yield.getAsBoolean())break;
+            } while (count < limit && (task = tasks.poll()) != null);
+        } finally {
+            if(MoveGrid.ENABLED)MoveGrid.clear();
+            EXECUTING.remove();
         }
+        return count;
     }
 
-    /** 当前线程是否正在执行玩家包任务（handle 展开中）。 */
     public static boolean isExecuting() {
         return Boolean.TRUE.equals(EXECUTING.get());
     }

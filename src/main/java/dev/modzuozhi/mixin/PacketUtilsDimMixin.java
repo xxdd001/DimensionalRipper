@@ -1,6 +1,7 @@
 package dev.modzuozhi.mixin;
 
 import dev.modzuozhi.ModZuozhi;
+import dev.modzuozhi.core.dimthread.PerfStats;
 import dev.modzuozhi.core.dimthread.IPlayerPacketQueue;
 import dev.modzuozhi.core.dimthread.PlayerPacketQueue;
 import net.minecraft.ReportedException;
@@ -85,21 +86,28 @@ public abstract class PacketUtilsDimMixin {
                 }
                 // 首次调度（Netty IO 线程）：投递到玩家所在维度的队列，由该维度线程在 tick 收口执行
                 ServerLevel playerLevel = (ServerLevel) ((ServerGamePacketListenerImpl) packetListener).player.level();
-                ((IPlayerPacketQueue) playerLevel).modzuozhi$playerPacketQueue().offer(() -> {
-                    if (packetListener.shouldHandleMessage(packet)) {
-                        try {
-                            packet.handle(packetListener);
-                        } catch (Exception e) {
-                            if (e instanceof ReportedException reportedException
-                                    && reportedException.getCause() instanceof OutOfMemoryError) {
-                                throw makeReportedException(e, packet, packetListener);
+                boolean wake = ((IPlayerPacketQueue) playerLevel).modzuozhi$playerPacketQueue().offerAndSignal(() -> {
+                    var stats = PerfStats.owner();
+                    long start = stats == null ? 0 : System.nanoTime();
+                    try {
+                        if (packetListener.shouldHandleMessage(packet)) {
+                            try {
+                                packet.handle(packetListener);
+                            } catch (Exception e) {
+                                if (e instanceof ReportedException reportedException
+                                        && reportedException.getCause() instanceof OutOfMemoryError) {
+                                    throw makeReportedException(e, packet, packetListener);
+                                }
+                                packetListener.onPacketError(packet, e);
                             }
-                            packetListener.onPacketError(packet, e);
+                        } else {
+                            LOGGER.debug("Ignoring packet due to disconnection: {}", packet);
                         }
-                    } else {
-                        LOGGER.debug("Ignoring packet due to disconnection: {}", packet);
+                    } finally {
+                        if (stats != null) stats.packet(packet.getClass(), start);
                     }
                 });
+                if (wake) dev.modzuozhi.core.dimthread.DimThreadCore.MANAGER.wake(playerLevel);
                 throw RunningOnDifferentThreadException.RUNNING_ON_DIFFERENT_THREAD;
             }
             // routeMainThread == true：落到下方走原版 BlockableEventLoop（主线程）路径

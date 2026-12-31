@@ -23,6 +23,18 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(ServerCommonPacketListenerImpl.class)
 public abstract class ServerCommonPacketListenerDimMixin {
 
+    // 兼容连接自行在网络线程或维度线程调用 onDisconnect 的路径。
+    @WrapOperation(method = "onDisconnect",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;halt(Z)V"))
+    private void modzuozhi_ownerHalt(MinecraftServer server, boolean wait, Operation<Void> original) {
+        var manager = dev.modzuozhi.core.dimthread.DimThreadCore.MANAGER;
+        if (!manager.isActive(server) || wait) {
+            original.call(server, wait);
+            return;
+        }
+        manager.requestOwnerStop(server);
+    }
+
     @WrapOperation(method = "disconnect(Lnet/minecraft/network/DisconnectionDetails;)V",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/server/MinecraftServer;executeBlocking(Ljava/lang/Runnable;)V"))

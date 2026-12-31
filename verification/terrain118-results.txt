@@ -1,0 +1,75 @@
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS IO 10000 mailbox turns, bind, reject, disable
+PASS idle checks 500 -> 39 in simulated 1s, immediate demand
+PASS 75000 send positions, ties, cancellation, transfer, rejected plan
+PASS layer yields, actual scheduler integration, completion, cancellation and release
+PASS two-layer overlap, error join both directions, busy fallback
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+PASS stale timer calls=0 late completion waiting=0
+PASS collection churn 100000, registration identity and dirty FIFO
+PASS save ordering, reload gate, failure propagation, flush
+PASS driver pause and in-flight ticket retirement
+PASS scoped capture, 10000 duplicate offers, single resume, retirement
+PASS independent terrain overlap, adjacent exclusion and reset
+Synthetic scheduler 20000 jobs x2, min/median/max ms=33.423704/41.277341/109.350179
+PASS stall probe captured once across consecutive checks
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 26.164 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 67.570 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 51.788 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 14.586 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=33 outcome=0
+PASS shared tasks=1025 callbacks=33 outcome=1
+PASS shared tasks=1025 callbacks=33 outcome=2
+PASS send window distinct under one slot=100
+PASS light mailbox 1000 pending, three checks, cancel, completed and closed
+PASS decode relief, FULL reserve and rejection exactly once
+PASS per-dimension window, sender identity, cancellation and late completion
+PASS dense admission fast=true, 3000 blocked offers 7.346 ms, FIFO and independent progress
+PASS shared tasks=1025 callbacks=1025 outcome=0
+PASS shared tasks=1025 callbacks=1025 outcome=1
+PASS shared tasks=1025 callbacks=1025 outcome=2
+PASS send window distinct under one slot=1
+PASS dense admission fast=false, 3000 blocked offers 80.104 ms, FIFO and independent progress
+PASS six hook sources on fixtures, default and opt-in plugin gates

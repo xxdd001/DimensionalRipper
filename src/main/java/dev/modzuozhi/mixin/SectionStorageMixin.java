@@ -2,13 +2,22 @@ package dev.modzuozhi.mixin;
 
 import dev.modzuozhi.core.collection.ConcurrentLong2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import net.minecraft.world.level.chunk.storage.SectionStorage;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import net.minecraft.world.level.ChunkPos;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
  * POI 区块存储表线程安全化（村民 POI 并发访问加固）。
@@ -37,4 +46,36 @@ public abstract class SectionStorageMixin<R> {
     @Mutable
     private final Long2ObjectMap<Optional<R>> storage =
             new ConcurrentLong2ObjectMap<>();
+
+    @Shadow
+    @Final
+    @Mutable
+    private LongLinkedOpenHashSet dirty;
+
+    /**
+     * {@code dirty} 会在维度线程 {@code PoiManager.tick -> SectionStorage.tick} 中被遍历/移除，
+     * 同时细粒度并行下的实体子任务线程（村民传感器/POI 修改）可能调用 {@code setDirty} 添加，
+     * fastutil 的 {@code LongLinkedOpenHashSet} 并发读写会破坏内部链表，导致
+     * {@code firstLong} 抛出 ArrayIndexOutOfBoundsException 并使维度循环死亡。
+     * 这里替换为逐方法同步的集合，保持原有插入顺序语义。
+     */
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void modzuozhi_threadSafeDirty(CallbackInfo ci) {
+        var safe = new dev.modzuozhi.core.collection.DirtySections();
+        safe.addAll(this.dirty);
+        this.dirty = safe;
+    }
+
+    // Only consumers share this gate. Producers and POI lookups never wait on column I/O.
+    @Unique private final Object modzuozhi_dirtyDrain = new Object();
+
+    @WrapMethod(method = "tick")
+    private void modzuozhi_tickDirty(BooleanSupplier budget, Operation<Void> original) {
+        synchronized (modzuozhi_dirtyDrain) { original.call(budget); }
+    }
+
+    @WrapMethod(method = "flush")
+    private void modzuozhi_flushDirty(ChunkPos pos, Operation<Void> original) {
+        synchronized (modzuozhi_dirtyDrain) { original.call(pos); }
+    }
 }

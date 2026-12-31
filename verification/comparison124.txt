@@ -1,0 +1,22 @@
+PASS three concurrent worlds, 32/33/128/129 boundaries, slot reuse and owner commits
+PASS policy, callbacks, removal, fixed/sharded switching and 10000 entities, adaptive=true
+PASS three concurrent worlds, 32/33/128/129 boundaries, slot reuse and owner commits
+PASS policy, callbacks, removal, fixed/sharded switching and 10000 entities, adaptive=false
+old
+PASS synthetic n=87 ticks=3000 jobs=6000 median=64.51 us p95=557.02 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=1541.12 us p95=5025.19 us
+new
+PASS synthetic n=87 ticks=3000 jobs=272 median=6.41 us p95=79.63 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=1134.08 us p95=3694.35 us
+new
+PASS synthetic n=87 ticks=3000 jobs=2700 median=8.35 us p95=989.76 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=2000.28 us p95=4754.87 us
+old
+PASS synthetic n=87 ticks=3000 jobs=6000 median=161.15 us p95=1535.07 us
+PASS synthetic n=10000 ticks=500 jobs=3312 median=1394.89 us p95=3874.98 us
+old
+PASS synthetic n=87 ticks=3000 jobs=6000 median=109.28 us p95=796.24 us
+PASS synthetic n=10000 ticks=500 jobs=3396 median=1055.24 us p95=3123.19 us
+new
+PASS synthetic n=87 ticks=3000 jobs=180 median=8.57 us p95=75.92 us
+PASS synthetic n=10000 ticks=500 jobs=2696 median=875.34 us p95=2131.26 us

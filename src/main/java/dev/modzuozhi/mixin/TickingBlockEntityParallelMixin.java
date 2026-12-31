@@ -8,6 +8,7 @@ import dev.modzuozhi.core.dimthread.FaultGuard;
 import dev.modzuozhi.core.dimthread.FineGrainScheduler;
 import dev.modzuozhi.core.dimthread.PostExecuteQueue;
 import dev.modzuozhi.core.dimthread.ShardGate;
+import dev.modzuozhi.core.dimthread.MachineBatch;
 import dev.modzuozhi.core.filter.SerDesFilter;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -26,28 +27,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
-/**
- * 方块实体（TE）细粒度并行（借鉴 MCMT 思路，写我们自己的实现）。
- * <p>
- * 在 {@code Level.tickBlockEntities()} 的 while 循环中，把线程安全（经
- * {@link SerDesFilter} 判定可并行）的 TE tick 提交到 {@link FineGrainScheduler.Barrier}
- * 并行执行，其余（黑名单/非 vanilla）串行；循环结束后 {@code await} 收口，再
- * {@code drain} 子任务投递的延迟回调。
- * <p>
- * <b>分片模式</b>：与实体分片同语义——循环内只按方块坐标稳定散列<b>收集</b>到分片数组，
- * 循环结束后<b>每片只 tryAcquire 一次</b>（整片打包为一个子任务，片内串行 tick），
- * 把掉拍粒度从"逐 TE 竞争"（会导致同片第 2 个起的 TE 全部被拒、永不执行）修正为
- * "整片掉拍延后"，与实体 Batch 聚合语义一致。
- * <p>
- * 线程安全关键：并行子任务运行在其它 worker 线程，可能并发写 {@code pendingBlockEntityTickers}
- * 等普通集合。这里拦截 {@code addBlockEntityTicker} / {@code addFreshBlockEntities}，
- * 在并行子任务上下文中把写入投递到 {@link PostExecuteQueue}，由维度 worker 串行执行。
- * <p>
- * 仅在 {@code /dimensionalripper fine on} 且维度并行激活、当前线程为维度 worker 时生效；
- * 关闭时完全退化为原版串行。
- */
+/** 先收集符合条件的机器，循环返回时按批量选择串行或并行。延迟写入在全部分片结束后执行。 */
 @Mixin(Level.class)
-public abstract class TickingBlockEntityParallelMixin {
+public abstract class TickingBlockEntityParallelMixin implements ChunkLock.Owner {
     @Shadow
     private void addBlockEntityTicker(TickingBlockEntity ticker) {
     }
@@ -56,15 +38,15 @@ public abstract class TickingBlockEntityParallelMixin {
     private void addFreshBlockEntities(Collection<BlockEntity> entities) {
     }
 
-    @Unique
-    private FineGrainScheduler.Barrier modzuozhi_teBarrier;
-    @Unique
-    private ShardGate modzuozhi_teGate;
-    @Unique
-    private boolean modzuozhi_teParallel;
-    /** 本 tick 按分片收集的待并行 TE（索引 = {@code ShardGate.shardOf(pos)}）。 */
-    @Unique
-    private List<TickingBlockEntity>[] modzuozhi_teShards;
+    @Unique private boolean modzuozhi_teParallel;
+    @Unique private final List<TickingBlockEntity> modzuozhi_pendingTe = new ArrayList<>();
+    @Unique private MachineBatch modzuozhi_teParts;
+    @Unique private final ChunkLock modzuozhi_locks = new ChunkLock();
+
+    @Override
+    public ChunkLock modzuozhi_chunkLocks() {
+        return modzuozhi_locks;
+    }
 
     @Unique
     private boolean modzuozhi_shouldParallel() {
@@ -75,7 +57,7 @@ public abstract class TickingBlockEntityParallelMixin {
             return false;
         }
         MinecraftServer server = serverLevel.getServer();
-        return server != null
+        return server != null && FaultGuard.allows(serverLevel.dimension())
                 && DimThreadCore.MANAGER.isActive(server)
                 && DimThreadCore.owns(Thread.currentThread());
     }
@@ -83,33 +65,16 @@ public abstract class TickingBlockEntityParallelMixin {
     @Inject(method = "tickBlockEntities", at = @At("HEAD"))
     private void modzuozhi_teBegin(CallbackInfo ci) {
         this.modzuozhi_teParallel = modzuozhi_shouldParallel();
-        // 每 tick 重建分片数组（16 槽），防止上一 tick 残留数据串拍
-        this.modzuozhi_teShards = new List[ShardGate.SHARDS];
-        if (this.modzuozhi_teParallel) {
-            this.modzuozhi_teBarrier = FineGrainScheduler.beginBarrier();
-            this.modzuozhi_teGate = ShardGate.teGate(((ServerLevel) (Object) this).dimension());
-        }
+        this.modzuozhi_pendingTe.clear();
     }
 
     @Redirect(method = "tickBlockEntities",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/world/level/block/entity/TickingBlockEntity;tick()V"))
     private void modzuozhi_teTick(TickingBlockEntity ticker) {
-        if (this.modzuozhi_teParallel && SerDesFilter.INSTANCE.isParallel(ticker)) {
-            MinecraftServer server = ((ServerLevel) (Object) this).getServer();
-            if (EntityTickParallel.isSharded()) {
-                // 分片模式：只收集，不在此处 tryAcquire（同拍冲突会让同片第 2 个起的 TE 全部误判掉拍）。
-                int shard = ShardGate.shardOf(ticker.getPos());
-                List<TickingBlockEntity> list = this.modzuozhi_teShards[shard];
-                if (list == null) {
-                    list = new ArrayList<>();
-                    this.modzuozhi_teShards[shard] = list;
-                }
-                list.add(ticker);
-            } else {
-                // 非分片回退：逐 TE 独立子任务并行（原语义）
-                this.modzuozhi_teBarrier.submit(server, ticker::tick, ticker.getPos());
-            }
+        if (this.modzuozhi_teParallel && SerDesFilter.INSTANCE.isParallel(ticker)
+                && !FaultGuard.isolated(ticker.getType())) {
+            this.modzuozhi_pendingTe.add(ticker);
         } else {
             ticker.tick();
         }
@@ -117,41 +82,90 @@ public abstract class TickingBlockEntityParallelMixin {
 
     @Inject(method = "tickBlockEntities", at = @At("RETURN"))
     private void modzuozhi_teEnd(CallbackInfo ci) {
-        if (this.modzuozhi_teParallel && this.modzuozhi_teBarrier != null) {
-            MinecraftServer server = ((ServerLevel) (Object) this).getServer();
-            for (int s = 0; s < ShardGate.SHARDS; s++) {
-                List<TickingBlockEntity> list = this.modzuozhi_teShards[s];
-                if (list == null || list.isEmpty()) {
-                    continue;
+        if (!this.modzuozhi_teParallel) return;
+        this.modzuozhi_teParallel = false;
+        List<TickingBlockEntity> pending = this.modzuozhi_pendingTe;
+        if (pending.isEmpty()) return;
+        var batchStats = dev.modzuozhi.core.dimthread.PerfStats.owner();
+        long batchStart = batchStats == null ? 0L : System.nanoTime();
+        try {
+            int groups = dev.modzuozhi.core.dimthread.AdaptiveBatch.groups(pending.size(), 16, ShardGate.SHARDS);
+            if (groups == 1) {
+                try {
+                    modzuozhi_tickTeShard(pending);
+                } finally {
+                    pending.clear();
                 }
-                // 每片一次 tryAcquire：掉拍 = 上一 tick 该片未完成（真实慢片），整片延后。
-                if (this.modzuozhi_teGate.tryAcquire(s)) {
-                    this.modzuozhi_teBarrier.submitShard(server, this.modzuozhi_teGate, s,
-                            () -> modzuozhi_tickTeShard(list));
-                } else {
-                    ShardGate.bumpTeMissed();
-                    ModZuozhi.LOGGER.debug("[TE] 分片 {} 掉拍(上 tick 未完成)，整片延后 1 tick", s);
-                }
+                return;
             }
-            this.modzuozhi_teBarrier.await();
-            this.modzuozhi_teBarrier.drain();
-            this.modzuozhi_teBarrier = null;
-            this.modzuozhi_teGate = null;
-            this.modzuozhi_teParallel = false;
+            ServerLevel level = (ServerLevel) (Object) this;
+            MinecraftServer server = level.getServer();
+            FineGrainScheduler.Barrier barrier = FineGrainScheduler.beginBarrier(level.dimension());
+            try {
+                if (EntityTickParallel.isSharded()) {
+                    if (modzuozhi_teParts == null) modzuozhi_teParts = new MachineBatch();
+                    MachineBatch batch = modzuozhi_teParts;
+                    ShardGate gate = ShardGate.teGate(level.dimension());
+                    int lanes = batch.split(pending, barrier.plan(gate, pending.size(), groups));
+                    for (int i = 0; i < lanes; i++) {
+                        int lane = i;
+                        if (!gate.tryAcquire(i)) throw new IllegalStateException("Block entity shard still active");
+                        barrier.submitShard(server, gate, i, () -> modzuozhi_runLane(batch, lane, pending));
+                    }
+                } else {
+                    for (TickingBlockEntity ticker : pending) {
+                        barrier.submit(modzuozhi_locks, () -> modzuozhi_runTicker(ticker), ChunkLock.key(ticker.getPos()));
+                    }
+                }
+            } finally {
+                barrier.await();
+                barrier.drain();
+                if (pending.size() > 65536) modzuozhi_teParts = null;
+                pending.clear();
+            }
+        } finally {
+            if (batchStats != null) batchStats.machineBatchNs.add(System.nanoTime() - batchStart);
         }
-        this.modzuozhi_teShards = null;
     }
 
-    /**
-     * 分片内逐个 TE tick：保持原逐 TE 提交的区块锁语义（同 chunk 的 TE 可能散列到不同片，
-     * 需锁所在区块防止并发改方块），单 TE 异常隔离。
-     */
+    @Unique
+    private void modzuozhi_runLane(MachineBatch batch, int lane, List<TickingBlockEntity> pending) {
+        long start = System.nanoTime();
+        for (int group = batch.head(lane); group >= 0; group = batch.following(group)) {
+            var lock = modzuozhi_locks.acquire(batch.key(group));
+            try {
+                for (int i = batch.first(group); i >= 0; i = batch.next(i)) {
+                    modzuozhi_runTicker(pending.get(i));
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+        if (System.nanoTime() - start > ShardGate.TICK_BUDGET_NS) ShardGate.bumpTeMissed();
+    }
+
+    @Unique
+    private void modzuozhi_runTicker(TickingBlockEntity ticker) {
+        try {
+            if (!ticker.isRemoved()) ticker.tick();
+        } catch (Throwable t) {
+            FaultGuard.isolate(ticker.getType());
+            ModZuozhi.LOGGER.error("[TE] 方块实体转串行", t);
+        }
+    }
+
+    // 小批量在维度线程按原顺序执行。
     @Unique
     private void modzuozhi_tickTeShard(List<TickingBlockEntity> list) {
         long t0 = System.nanoTime();
         for (TickingBlockEntity ticker : list) {
-            try (AutoCloseable lock = ChunkLock.lock(ticker.getPos())) {
-                ticker.tick();
+            try {
+                var lock = modzuozhi_locks.acquire(ChunkLock.key(ticker.getPos()));
+                try {
+                    modzuozhi_runTicker(ticker);
+                } finally {
+                    lock.unlock();
+                }
             } catch (Throwable t) {
                 ModZuozhi.LOGGER.error("[TE] 分片子任务异常", t);
                 FaultGuard.onSubTaskFailure();

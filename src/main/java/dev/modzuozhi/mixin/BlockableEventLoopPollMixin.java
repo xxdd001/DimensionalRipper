@@ -2,6 +2,7 @@ package dev.modzuozhi.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import dev.modzuozhi.core.dimthread.ChunkPump;
 import net.minecraft.util.thread.BlockableEventLoop;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -28,7 +29,7 @@ import java.util.Queue;
  * 被并发抢走时返回 false，下一拍自愈；单线程时语义与原版完全一致。
  */
 @Mixin(BlockableEventLoop.class)
-public abstract class BlockableEventLoopPollMixin<R extends Runnable> {
+public abstract class BlockableEventLoopPollMixin<R extends Runnable> implements ChunkPump.Queue {
 
     @Shadow
     @Final
@@ -45,6 +46,12 @@ public abstract class BlockableEventLoopPollMixin<R extends Runnable> {
 
     @WrapMethod(method = "pollTask")
     private boolean modzuozhi_safePollTask(Operation<Boolean> original) {
+        return modzuozhi$runHead();
+    }
+
+    @Override public boolean modzuozhi$queued(){return pendingRunnables.peek()!=null;}
+
+    @Override public boolean modzuozhi$runHead() {
         R r = this.pendingRunnables.peek();
         if (r == null) {
             return false;

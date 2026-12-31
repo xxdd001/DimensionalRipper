@@ -19,9 +19,9 @@ import java.util.function.Consumer;
  * <p>
  * 实体 tick 并行与方块实体/区块环境并行的关键区别：{@code ServerLevel.tick} 里对每个实体
  * 的 {@code guardEntityTick(...)} 调用位于 {@code entityTickList.forEach(...)} 的 lambda 内部，
- * 无法像 TE/区块那样在循环体内 {@code @Redirect}。因此这里用 <b>ThreadLocal 屏障</b>在
+ * 无法像 TE/区块那样在循环体内 {@code @Redirect}。因此这里用 <b>ThreadLocal 收集窗口</b>在
  * {@code ServerLevelEntityTickMixin} 的 {@code forEach} 前后建立/收口，再由
- * {@code EntityTickParallelMixin} 在 {@code guardEntityTick} 处读取当前屏障并提交并行。
+ * {@code EntityTickParallelMixin} 在 {@code guardEntityTick} 处收集实体。
  * <p>
  * <b>第14步（对齐 Async 零锁路线）</b>：实体移动、生成、移除的共享状态（{@code EntityLookup}、
  * {@code knownUuids}、{@code chunkVisibility}、section 存储）已全部并发化，不再需要全局锁
@@ -30,10 +30,7 @@ import java.util.function.Consumer;
  * 与增删的互斥（Async 未去掉分片锁，保留为安全边界；分片竞争在 256 片下极低，不是瓶颈）。
  */
 public final class EntityTickParallel {
-    /** 当前维度 worker 线程正在并行 tick 的实体屏障（仅 worker 线程非 null）。 */
-    private static final ThreadLocal<FineGrainScheduler.Barrier> CURRENT = new ThreadLocal<>();
-
-    /** 本 tick 收集的待并行实体批（仅并行窗口 worker 线程非 null）。 */
+    // Only empty buffers may remain on a pooled thread between phases.
     private static final ThreadLocal<Batch> BATCH = new ThreadLocal<>();
 
     /** 分片锁数量（2 的幂）。越大锁竞争越小，内存开销约 256×对象头，可忽略。 */
@@ -41,19 +38,17 @@ public final class EntityTickParallel {
     /** 分片读写锁数组：保护单个 {@code EntitySection} 的内容读写（{@code ClassInstanceMultiMap}）。 */
     private static final ReentrantReadWriteLock[] SECTION_LOCKS = new ReentrantReadWriteLock[STRIPE_COUNT];
 
-    /**
-     * 实体分片 Claim 门表：按维度隔离（不同维度的实体循环各自独立 claim，互不掉拍）。
-     * <p>
-     * 门状态跨 tick 存续：本 tick 提交的某片未完成前，下 tick 对该片 tryAcquire 失败 →
-     * 整片掉拍延后（等价"该片本 tick 视为空"）。阶段收口 {@link FineGrainScheduler.Barrier#await()}
-     * 只等待"实际提交的片"，慢片不再阻塞维度 worker（借鉴 Tessellate 慢区域掉拍思想）。
-     */
-    private static final ConcurrentHashMap<ResourceKey<?>, ShardGate> GATES = new ConcurrentHashMap<>();
+    /** 每个维度独享分片门。阶段之间必须完成全部分片。 */
+    private static final class EntityLane {
+        final ShardGate gate = new ShardGate();
+        final EntityBatchPolicy policy = new EntityBatchPolicy();
+    }
+    private static final ConcurrentHashMap<ResourceKey<?>, EntityLane> GATES = new ConcurrentHashMap<>();
 
     /**
      * 累计掉拍分片数（诊断 / status 展示）。
      * <p>
-     * 观测型指标：{@link #modzuozhi_tickShard} 中分片任务实际耗时 &gt; {@link ShardGate#TICK_BUDGET_NS}
+     * 观测型指标：{@link #tickShard} 中分片任务实际耗时 &gt; {@link ShardGate#TICK_BUDGET_NS}
      * （一 tick 预算）即计一次"该片本 tick 掉拍"——它没能在一拍时间内处理完本片负载（慢片）。
      * claim 抢占失败路径因阶段收口 {@link FineGrainScheduler.Barrier#await()} 会在本 tick 内等齐
      * 所有已提交分片，结构上不可达，仅保留作为兜底。
@@ -193,7 +188,7 @@ public final class EntityTickParallel {
      * FaultGuard 降级）瞬间，{@code SUB_POOL} 里可能仍有<b>已提交未跑完</b>的实体子任务；
      * 它们与退化为串行的维度 tick / 主线程并发改 {@code EntitySection}。因此只要还存在残留
      * 子任务（{@link FineGrainScheduler#activeSubTasks()} &gt; 0），锁就必须保持启用，直到
-     * {@code awaitIdle} 把它们全部排空后才回到零锁纯串行。
+     * 屏障确认任务完成后才回到零锁纯串行。
      * <p>
      * 注意：本判定可能随时间变化（{@code fine on|off} 切换）。lock/unlock 的<b>配对一致性</b>
      * 由 {@link #LOCK_STACK} 保证——lock 时快照本判定，unlock 严格按快照执行，不会因判定
@@ -203,9 +198,9 @@ public final class EntityTickParallel {
         return !FineGrainScheduler.isEnabled() && FineGrainScheduler.activeSubTasks() == 0;
     }
 
-    /** 当前线程的实体屏障（worker 端）；无则 null。 */
-    public static FineGrainScheduler.Barrier current() {
-        return CURRENT.get();
+    public static boolean collecting() {
+        Batch batch = BATCH.get();
+        return batch != null && batch.collecting;
     }
 
     /** 实体分片并行开关（默认开启；关闭时回退旧的批式 {@code submitBatch} 路径）。 */
@@ -223,123 +218,159 @@ public final class EntityTickParallel {
         return MISSED_SHARDS.sum();
     }
 
-    /**
-     * 本 tick 收集的一批待并行实体（同一 consumer，即 {@code tickNonPassenger}）。
-     * 收集代替逐实体提交：循环结束后按稳定 id 分片，每片独立提交（分片 Claim 模型），
-     * 或按线程池大小切成块提交（非分片回退），把每实体一次的调度/屏障计数开销降到 O(线程数)。
-     */
-    public static final class Batch {
-        public final MinecraftServer server;
-        public final Consumer<Entity> consumer;
-        public final ResourceKey<Level> dimension;
-        /** 按分片存放的实体列表（索引 = entity.getId() & (SHARDS-1)）。 */
-        private final List<Entity>[] shards = new List[ShardGate.SHARDS];
-
-        public Batch(MinecraftServer server, Consumer<Entity> consumer, ResourceKey<Level> dimension) {
-            this.server = server;
-            this.consumer = consumer;
-            this.dimension = dimension;
+    private static final class Batch {
+        final List<Entity> entities = new ArrayList<>();
+        final ShardBuffers<Entity> shards = new ShardBuffers<>();
+        // Slot readers finish before release(). Cache only the slot number and this emptyable batch.
+        private Runnable[] jobs;
+        Runnable job(int slot) {
+            if (jobs == null) jobs = new Runnable[ShardGate.SHARDS];
+            Runnable job = jobs[slot];
+            if (job == null) jobs[slot] = job = () -> tickShard(shards.part(slot), consumer);
+            return job;
         }
+        MinecraftServer server;
+        Consumer<Entity> consumer;
+        ResourceKey<Level> dimension;
+        Batch parent;
+        boolean collecting;
+        boolean inUse;
 
-        /** 收集一个实体：按稳定 id 分流到对应分片（id 自增、分布均匀）。 */
-        public void add(Entity entity) {
-            int shard = entity.getId() & (ShardGate.SHARDS - 1);
-            List<Entity> list = this.shards[shard];
-            if (list == null) {
-                list = new ArrayList<>();
-                this.shards[shard] = list;
+        void release() {
+            if (parent != null) {
+                BATCH.set(parent);
+                return;
             }
-            list.add(entity);
-        }
-
-        /** 全部分片数组（end 遍历用）。 */
-        public List<Entity>[] allShards() {
-            return this.shards;
-        }
-
-        /** 汇总全量实体列表（仅非分片回退路径使用）。 */
-        public List<Entity> merged() {
-            List<Entity> all = new ArrayList<>();
-            for (List<Entity> shard : this.shards) {
-                if (shard != null) {
-                    all.addAll(shard);
-                }
+            if (entities.size() > 65536) {
+                BATCH.remove();
+                return;
             }
-            return all;
+            entities.clear();
+            shards.clear();
+            server = null;
+            consumer = null;
+            dimension = null;
+            inUse = false;
         }
     }
 
-    /** 收集一个待并行 tick 的实体（在 {@code guardEntityTick} 中调用，替代逐实体提交）。 */
     public static void collect(MinecraftServer server, Consumer<Entity> consumer, Entity entity) {
         Batch batch = BATCH.get();
-        if (batch == null) {
-            batch = new Batch(server, consumer, entity.level().dimension());
-            BATCH.set(batch);
+        if (batch.entities.isEmpty()) {
+            batch.server = server;
+            batch.consumer = consumer;
+            batch.dimension = entity.level().dimension();
         }
-        batch.add(entity);
+        batch.entities.add(entity);
     }
 
-    /** 实体循环开始：为本维度 tick 建立实体子任务屏障（仅 worker 线程调用）。 */
+    /** Collection is independent of the barrier. Reentry must never borrow live slots. */
     public static void begin() {
-        CURRENT.set(FineGrainScheduler.beginBarrier());
+        Batch batch = BATCH.get();
+        if (batch == null || batch.inUse) {
+            Batch fresh = new Batch();
+            fresh.parent = batch;
+            BATCH.set(fresh);
+            batch = fresh;
+        }
+        batch.inUse = batch.collecting = true;
     }
 
-    /**
-     * 实体循环结束（finally 中调用）：分片模式先按片 Claim 提交（慢片掉拍延后），
-     * 再等待已提交的子任务全部完成并执行延迟回调，清除上下文。
-     */
     public static void end() {
-        FineGrainScheduler.Barrier barrier = CURRENT.get();
-        if (barrier == null) {
-            return;
-        }
-        CURRENT.remove();
         Batch batch = BATCH.get();
-        BATCH.remove();
-        if (batch != null) {
-            if (sharded) {
-                ShardGate gate = GATES.computeIfAbsent(batch.dimension, key -> new ShardGate());
-                List<Entity>[] shards = batch.allShards();
-                for (int s = 0; s < ShardGate.SHARDS; s++) {
-                    List<Entity> entities = shards[s];
-                    if (entities == null || entities.isEmpty()) {
-                        continue;
-                    }
-                    if (gate.tryAcquire(s)) {
-                        barrier.submitShard(batch.server, gate, s,
-                                () -> modzuozhi_tickShard(entities, batch.consumer));
-                    } else {
-                        MISSED_SHARDS.increment();
-                        ModZuozhi.LOGGER.debug("[EntityTick] 实体分片 {} 掉拍(上 tick 未完成)，整体延后 1 tick", s);
-                    }
-                }
-            } else {
-                List<Entity> all = batch.merged();
-                if (!all.isEmpty()) {
-                    barrier.submitBatch(batch.server, all, batch.consumer);
-                }
+        if (batch == null || !batch.collecting) return;
+        batch.collecting = false;
+        try {
+            if (batch.entities.isEmpty()) return;
+            PerfStats.Stages stats = PerfStats.owner();
+            if (stats != null) stats.collected.add(batch.entities.size());
+            int size = batch.entities.size();
+            int groups = AdaptiveBatch.groups(size, 32, ShardGate.SHARDS);
+            boolean split = sharded;
+            EntityLane lane = groups == 1 || !split ? null :
+                    GATES.computeIfAbsent(batch.dimension, key -> new EntityLane());
+            EntityBatchPolicy policy = null;
+            if (EntityBatchPolicy.ENABLED && batch.parent == null) {
+                if (lane != null && size <= EntityBatchPolicy.LIMIT) policy = lane.policy;
+                else if (lane != null) lane.policy.reset();
             }
+            boolean direct = groups == 1 || policy != null && policy.chooseDirect(size);
+            long start = policy != null || stats != null ? System.nanoTime() : 0;
+            if (direct) tickShard(batch.entities, batch.consumer);
+            else dispatch(batch, groups, stats, lane);
+            if (policy != null || stats != null) {
+                long elapsed = System.nanoTime() - start;
+                if (policy != null) policy.observe(size, direct, elapsed);
+                if (stats != null) stats.entityBatch(direct, split, size, elapsed);
+            }
+        } finally {
+            batch.release();
         }
-        barrier.await();
-        barrier.drain();
     }
+
+    private static void dispatch(Batch batch, int groups, PerfStats.Stages stats, EntityLane lane) {
+        FineGrainScheduler.Barrier barrier = FineGrainScheduler.beginBarrier(batch.dimension);
+        try {
+            if (lane == null) {
+                int jobs = barrier.submitCountedBatch(batch.server, batch.entities, batch.consumer);
+                if (stats != null) stats.fixedJobs.add(jobs);
+                return;
+            }
+            ShardGate gate = lane.gate;
+            groups = barrier.plan(gate, batch.entities.size(), groups);
+            int capacity = batch.entities.size() / groups + 1;
+            for (int index = 0; index < batch.entities.size(); index++) {
+                Entity entity = batch.entities.get(index);
+                int slot = entity.getId() & (groups - 1);
+                batch.shards.add(slot, entity, capacity);
+            }
+            int jobs = 0;
+            for (int i = 0; i < groups; i++) {
+                List<Entity> part = batch.shards.part(i);
+                if (part == null) continue;
+                Runnable job = batch.entities.size() <= EntityBatchPolicy.LIMIT
+                        ? batch.job(i) : () -> tickShard(part, batch.consumer);
+                if (!gate.tryAcquire(i)) throw new IllegalStateException("Entity shard still active");
+                barrier.submitShard(batch.server, gate, i, job);
+                jobs++;
+            }
+            if (stats != null) stats.shardJobs.add(jobs);
+        } finally {
+            long start = stats == null ? 0 : System.nanoTime();
+            barrier.await();
+            if (stats != null) {
+                long now = System.nanoTime();
+                stats.joinNs.add(now - start);
+                start = now;
+            }
+            barrier.drain();
+            if (stats != null) stats.commitNs.add(System.nanoTime() - start);
+        }
+    }
+
+    private static final LongAdder TICKED = new LongAdder();
+    public static long ticked() { return TICKED.sum(); }
 
     /** 分片内逐实体 tick：单实体异常隔离（与批式路径语义一致），异常计入 FaultGuard。 */
-    private static void modzuozhi_tickShard(List<Entity> entities, Consumer<Entity> consumer) {
+    static void tickShard(List<Entity> entities, Consumer<Entity> consumer) {
         long t0 = System.nanoTime();
+        int completed = 0;
         for (Entity entity : entities) {
             try {
                 if (!entity.isRemoved()) {
                     consumer.accept(entity);
+                    completed++;
                 }
             } catch (Throwable t) {
                 ModZuozhi.LOGGER.error("[EntityTick] 实体分片子任务异常", t);
-                FaultGuard.onSubTaskFailure();
+                FaultGuard.isolate(entity.getType());
             }
         }
+        TICKED.add(completed);
         // 观测型掉拍：本片负载没能在单 tick 预算内处理完（慢片），累计一次。
         if (System.nanoTime() - t0 > ShardGate.TICK_BUDGET_NS) {
             MISSED_SHARDS.increment();
         }
     }
+    static void forget(Object key) { GATES.remove(key); }
 }

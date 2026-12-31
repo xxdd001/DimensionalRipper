@@ -43,4 +43,15 @@ public abstract class EntitySectionManagerMixin<T extends EntityAccess> {
     @Final
     @Mutable
     private final Long2ObjectMap<Visibility> chunkVisibility = new ConcurrentLong2ObjectMap<>();
+
+    @Shadow @Final @Mutable
+    private it.unimi.dsi.fastutil.longs.LongSet chunksToUnload;
+
+    @org.spongepowered.asm.mixin.injection.Inject(method = "<init>",
+            at = @org.spongepowered.asm.mixin.injection.At("RETURN"))
+    private void modzuozhi_installUnloadSet(org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        var safe = new dev.modzuozhi.core.collection.UnloadSet();
+        safe.addAll(this.chunksToUnload);
+        this.chunksToUnload = safe;
+    }
 }

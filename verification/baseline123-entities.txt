@@ -1,0 +1,6 @@
+PASS synthetic n=87 ticks=3000 jobs=6000 median=64.51 us p95=557.02 us
+PASS synthetic n=10000 ticks=500 jobs=4000 median=1541.12 us p95=5025.19 us
+PASS synthetic n=87 ticks=3000 jobs=6000 median=161.15 us p95=1535.07 us
+PASS synthetic n=10000 ticks=500 jobs=3312 median=1394.89 us p95=3874.98 us
+PASS synthetic n=87 ticks=3000 jobs=6000 median=109.28 us p95=796.24 us
+PASS synthetic n=10000 ticks=500 jobs=3396 median=1055.24 us p95=3123.19 us

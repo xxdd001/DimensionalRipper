@@ -1,6 +1,7 @@
 package dev.modzuozhi.mixin;
 
 import dev.modzuozhi.ModZuozhi;
+import dev.modzuozhi.core.dimthread.TerrainCompute;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ByteMaps;
 import net.minecraft.Util;
@@ -53,6 +54,6 @@ public abstract class ChunkMapLoadOffloadMixin {
         index = 1
     )
     private Executor modzuozhi$deserializeOffMainThread(Executor executor) {
-        return (ModZuozhi.isEnabled() && ENABLED) ? Util.backgroundExecutor() : executor;
+        return (ModZuozhi.isEnabled() && ENABLED) ? TerrainCompute.decodeExecutor() : executor;
     }
 }

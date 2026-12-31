@@ -24,7 +24,7 @@ import java.util.List;
  * 原版 {@code ServerConnectionListener.tick()} 会 tick 所有连接（游戏连接触发
  * {@code ServerPlayer.doTick()}）。维度 loop 的 {@code tickConnections()} 已经 tick 了它
  * 名下的游戏连接，因此这里对 {@link ServerGamePacketListenerImpl}（游戏连接）只做「断开时
- * 从监听列表移除」，不 tick、不重复清理（断开清理由 loop 完成）。登录/状态/配置连接仍在本处 tick。
+ * 从监听列表移除」，在列表锁外由主线程统一清理。登录/状态/配置连接仍在本处 tick。
  */
 @Mixin(ServerConnectionListener.class)
 public abstract class ServerConnectionListenerMixin {
@@ -44,6 +44,7 @@ public abstract class ServerConnectionListenerMixin {
     @Overwrite
     public void tick() {
         boolean active = DimThreadCore.MANAGER.isActive(this.server);
+        List<Connection> closed = null;
         synchronized (this.connections) {
             Iterator<Connection> iterator = this.connections.iterator();
             while (iterator.hasNext()) {
@@ -69,10 +70,20 @@ public abstract class ServerConnectionListenerMixin {
                     }
                 } else {
                     iterator.remove();
-                    if (!game || !active) {
+                    if (game && active) {
+                        if (closed == null) closed = new java.util.ArrayList<>();
+                        closed.add(connection);
+                    } else {
                         connection.handleDisconnection();
                     }
                 }
+            }
+        }
+        // 断线可能同步触发 IntegratedServer.halt。不能持有列表锁或 route.gate。
+        if (closed != null) {
+            for (Connection connection : closed) {
+                DimThreadCore.MANAGER.unrouteConnection(connection);
+                connection.handleDisconnection();
             }
         }
     }

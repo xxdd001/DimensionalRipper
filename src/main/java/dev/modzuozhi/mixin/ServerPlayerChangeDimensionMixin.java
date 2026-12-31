@@ -3,6 +3,8 @@ package dev.modzuozhi.mixin;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.modzuozhi.core.dimthread.DimThreadCore;
+import dev.modzuozhi.core.dimthread.DistanceManagerLock;
+import dev.modzuozhi.core.dimthread.FineGrainScheduler;
 import dev.modzuozhi.core.dimthread.DimensionChangeQueue;
 import dev.modzuozhi.core.dimthread.ServerManager;
 import net.minecraft.network.Connection;
@@ -40,7 +42,8 @@ public abstract class ServerPlayerChangeDimensionMixin {
         if (!DimThreadCore.MANAGER.isActive(server)) {
             return original.call(transition);
         }
-        if (DimThreadCore.owns(Thread.currentThread())) {
+        if (DimThreadCore.owns(Thread.currentThread()) || FineGrainScheduler.inSubTask()
+                || DistanceManagerLock.held()) {
             DimensionChangeQueue.schedule((Entity) (Object) this, transition);
             return null;
         }

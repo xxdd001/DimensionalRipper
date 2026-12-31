@@ -36,7 +36,8 @@ public abstract class EntityTickParallelMixin {
 
     @Inject(method = "guardEntityTick", at = @At("HEAD"), cancellable = true)
     private void modzuozhi_guardEntityTick(Consumer<Entity> consumer, Entity entity, CallbackInfo ci) {
-        if (EntityTickParallel.current() == null || !EntityTickFilter.isParallel(entity)) {
+        if (!EntityTickParallel.collecting() || !EntityTickFilter.isParallel(entity)
+                || dev.modzuozhi.core.dimthread.FaultGuard.isolated(entity.getType())) {
             // 非并行窗口或非白名单实体（含玩家）：走原版串行（guardEntityTick 原文）
             return;
         }
@@ -57,7 +58,7 @@ public abstract class EntityTickParallelMixin {
 
     /**
      * 实体所在区块是否已 FULL（线程无关，直接查 ChunkHolder 的 FULL future）。
-     * 与 {@link ServerChunkCacheMixin} 的 subtask 缓存同源，不依赖共享 lastChunk 缓存（防撕裂误判）。
+     * 与 {@link ServerChunkCacheMixin} 的子任务查询使用相同的活动区块来源，不依赖共享 lastChunk 缓存（防撕裂误判）。
      */
     @Unique
     private static boolean modzuozhi_entityChunkReady(ServerLevel level, Entity entity) {

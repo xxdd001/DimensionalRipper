@@ -1,0 +1,4 @@
+REPRO stale timer calls=1 late completion waiting=-1
+REPRO stale timer calls=1 late completion waiting=-1
+REPRO stale timer calls=1 late completion waiting=-1
+Synthetic scheduler 20000 jobs x2, min/median/max ms=32.268779/66.264937/124.479907

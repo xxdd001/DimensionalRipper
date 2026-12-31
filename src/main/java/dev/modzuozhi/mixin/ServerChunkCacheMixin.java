@@ -4,6 +4,8 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.modzuozhi.ModZuozhi;
+import dev.modzuozhi.core.dimthread.ChunkBatch;
+import dev.modzuozhi.core.dimthread.AdaptiveBatch;
 import dev.modzuozhi.core.dimthread.ChunkLock;
 import dev.modzuozhi.core.dimthread.DimThreadCore;
 import dev.modzuozhi.core.dimthread.EntityTickParallel;
@@ -38,9 +40,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -131,7 +131,7 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
      * <p>
      * <b>第10步（修复撕裂回退 + 修复死锁）</b>：
      * <ul>
-     *   <li>FULL 命中：走 {@link #modzuozhi_subtaskCacheLookup}，绝不用共享 4 槽 lastChunk 缓存
+     *   <li>FULL 命中：走 {@link #modzuozhi_currentFullChunk}，绝不用共享 4 槽 lastChunk 缓存
      *       （多线程并发写会撕裂，拿到其它坐标区块 → 碰撞把地面读成空气 → 村民遁地）。</li>
      *   <li>FULL 未命中（区块尚未 FULL，多为加载/生成中）：<b>非阻塞</b>占位返回，<b>绝不能等待</b>——
      *       区块生成管线由维度 worker 的 {@code chunkSource.tick} / 服务器主线程驱动，而这两者此刻
@@ -149,7 +149,7 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
         if (status != ChunkStatus.FULL) {
             return original.call(x, z, status, required);
         }
-        LevelChunk full = modzuozhi_subtaskCacheLookup(x, z);
+        LevelChunk full = modzuozhi_currentFullChunk(x, z);
         if (full != null) {
             return full;
         }
@@ -196,7 +196,7 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
         if (!FineGrainScheduler.inSubTask()) {
             return original.call(x, z);
         }
-        return modzuozhi_subtaskCacheLookup(x, z);
+        return modzuozhi_currentFullChunk(x, z);
     }
 
     /**
@@ -211,40 +211,9 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
         // 子任务线程：不写共享缓存
     }
 
-    // ===== 第5步（6c）：子任务线程专用并发区块缓存 =====
-    //
-    // 目标：减少子任务线程高频 getChunkNow/getChunk(FULL)（碰撞检测、AI 传感器）的
-    // ChunkHolder future 解析开销与共享缓存撕裂风险。设计要点：
-    //   1. 只缓存 FULL 状态的 LevelChunk（碰撞/AI 只读完整区块）；
-    //   2. 用 ConcurrentHashMap（线程安全）按 chunk pos 缓存，天然与维度隔离（per-cache 字段）；
-    //   3. 命中前先校验 ChunkHolder 仍可见（区块未卸载），杜绝返回已卸载/失效区块；
-    //   4. 位置校验（x/z 匹配）双保险，防止任何错块路径（吸取 lastChunk 撕裂教训）；
-    //   5. 超过阈值时清空，避免长期运行内存膨胀（区块生命周期短，全清可接受）。
-
-    /** 子任务线程专用 FULL 区块缓存：chunkPos(long) → LevelChunk。 */
+    /** 直接读取可见 holder 的当前 FULL 结果，不保留卸载前的对象引用。 */
     @Unique
-    private final ConcurrentHashMap<Long, LevelChunk> modzuozhi_subtaskChunkCache = new ConcurrentHashMap<>();
-
-    /** 缓存条目上限，超过即整表清空。 */
-    @Unique
-    private static final int MODZUOZHI_CACHE_MAX = 8192;
-
-    /**
-     * 子任务线程读取 FULL 区块：优先命中缓存，未命中则从 ChunkHolder 读取并回填缓存。
-     * <p>
-     * <b>正确性关键</b>：本方法不仅被「只读」路径（碰撞检测、AI 传感器）调用，也会被
-     * <b>写入</b>路径（爆炸破坏方块 → {@code Level.setBlock → getChunkAt → getChunk(FULL)}）
-     * 调用。因此返回的 {@code LevelChunk} <b>必须是 ChunkHolder 当前活动对象</b>，否则
-     * {@code setBlockState} 会写到已过期（重载前）的对象上，导致方块状态丢失/复活（例如
-     * 爆炸破坏的 TNT 在存档中复活并再次爆炸）。
-     * <p>
-     * 校验策略：命中缓存后，用 {@code holder.getFullChunkFuture().getNow(...)} 解析当前活动
-     * 对象，与缓存做<b>对象身份（==）</b>比较——一致才返回缓存（对象未变，安全）；
-     * 不一致说明区块已重载，返回并回填新对象。completed future 的 {@code getNow} 开销可忽略，
-     * 但彻底杜绝"写到过期对象"这一致数据损坏路径。
-     */
-    @Unique
-    private LevelChunk modzuozhi_subtaskCacheLookup(int x, int z) {
+    private LevelChunk modzuozhi_currentFullChunk(int x, int z) {
         long key = ChunkPos.asLong(x, z);
         ChunkHolder holder = ((ServerChunkCacheAccessor) (Object) this)
                 .modzuozhi_getVisibleChunkIfPresent(key);
@@ -252,20 +221,7 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
             // 区块不在可见列表：不缓存（避免缓存已卸载区块），直接返回 null
             return null;
         }
-        // 解析当前活动 FULL 区块（completed future，开销极低）
-        LevelChunk full = holder.getFullChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK).orElse(null);
-        if (full == null) {
-            return null;
-        }
-        // 身份校验：缓存对象与当前活动对象一致才可复用（防止写已过期对象）
-        LevelChunk cached = this.modzuozhi_subtaskChunkCache.get(key);
-        if (cached != full) {
-            this.modzuozhi_subtaskChunkCache.put(key, full);
-            if (this.modzuozhi_subtaskChunkCache.size() > MODZUOZHI_CACHE_MAX) {
-                this.modzuozhi_subtaskChunkCache.clear();
-            }
-        }
-        return full;
+        return holder.getFullChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK).orElse(null);
     }
 
     // ===== 第3步：区块环境 tick（随机 tick / 流体）跨 chunk 并行 =====
@@ -273,19 +229,12 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
     /** 并行开启且处于维度 worker 线程时才收集待并行的区块。 */
     @Unique
     private boolean modzuozhi_chunkParallel;
-    /** 收集的待并行区块：(ServerLevel, LevelChunk, randomTickSpeed)。 */
     @Unique
-    private final List<Object[]> modzuozhi_pendingChunks = new ArrayList<>();
-    /** 本次 chunk tick 的子任务屏障。 */
-    @Unique
-    private FineGrainScheduler.Barrier modzuozhi_chunkBarrier;
-    /** 区块环境分片门（跨 tick 存续，慢片掉拍时本 tick 该区块延后）。 */
-    @Unique
-    private ShardGate modzuozhi_chunkGate;
+    private final ChunkBatch modzuozhi_pendingChunks = new ChunkBatch();
 
     @Unique
     private boolean modzuozhi_chunkShouldParallel() {
-        if (!FineGrainScheduler.isEnabled()) {
+        if (!FineGrainScheduler.isEnabled() || !FaultGuard.allows(this.level.dimension())) {
             return false;
         }
         MinecraftServer server = this.level.getServer();
@@ -310,7 +259,7 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
                     target = "Lnet/minecraft/server/level/ServerLevel;tickChunk(Lnet/minecraft/world/level/chunk/LevelChunk;I)V"))
     private void modzuozhi_chunkTick(ServerLevel level, LevelChunk chunk, int randomTickSpeed) {
         if (this.modzuozhi_chunkParallel) {
-            this.modzuozhi_pendingChunks.add(new Object[]{level, chunk, randomTickSpeed});
+            this.modzuozhi_pendingChunks.add(chunk, randomTickSpeed);
         } else {
             level.tickChunk(chunk, randomTickSpeed);
         }
@@ -331,83 +280,72 @@ public abstract class ServerChunkCacheMixin implements IMutableMainThread {
 
     @Unique
     private void modzuozhi_flushChunkTicks() {
-        if (!this.modzuozhi_chunkParallel || this.modzuozhi_pendingChunks.isEmpty()) {
-            this.modzuozhi_chunkParallel = false;
-            return;
-        }
-        MinecraftServer server = this.level.getServer();
-        this.modzuozhi_chunkBarrier = FineGrainScheduler.beginBarrier();
-        this.modzuozhi_chunkGate = ShardGate.chunkGate(this.level.dimension());
-        boolean sharded = EntityTickParallel.isSharded();
-        if (sharded) {
-            // 分片模式：先按区块坐标稳定散列聚合收集，收口时每片只 tryAcquire 一次。
-            // 逐区块 tryAcquire 会让同片第 2 个起的区块全部被同拍竞争误判为掉拍（永不随机 tick）。
-            List<Object[]>[] shards = new List[ShardGate.SHARDS];
-            for (Object[] entry : this.modzuozhi_pendingChunks) {
-                LevelChunk chunk = (LevelChunk) entry[1];
-                ChunkPos cpos = chunk.getPos();
-                int s = ShardGate.shardOf(ChunkPos.asLong(cpos.x, cpos.z));
-                List<Object[]> list = shards[s];
-                if (list == null) {
-                    list = new ArrayList<>();
-                    shards[s] = list;
-                }
-                list.add(entry);
-            }
-            for (int s = 0; s < ShardGate.SHARDS; s++) {
-                List<Object[]> list = shards[s];
-                if (list == null || list.isEmpty()) {
-                    continue;
-                }
-                if (this.modzuozhi_chunkGate.tryAcquire(s)) {
-                    this.modzuozhi_chunkBarrier.submitShard(server, this.modzuozhi_chunkGate, s,
-                            () -> modzuozhi_tickChunkShard(list));
-                } else {
-                    ShardGate.bumpChunkMissed();
-                    ModZuozhi.LOGGER.debug("[ChunkEnv] 分片 {} 掉拍(上 tick 未完成)，整片延后 1 tick", s);
-                }
-            }
-        } else {
-            for (Object[] entry : this.modzuozhi_pendingChunks) {
-                ServerLevel level = (ServerLevel) entry[0];
-                LevelChunk chunk = (LevelChunk) entry[1];
-                int randomTickSpeed = (Integer) entry[2];
-                Runnable task = () -> {
-                    // 线程本地随机源，避免并行子任务跨线程访问共享 Level.random
-                    ((IChunkEnvTick) level).modzuozhi_tickChunk(chunk, randomTickSpeed, RandomSource.create());
-                };
-                this.modzuozhi_chunkBarrier.submit(server, task, chunk.getPos().getWorldPosition());
-            }
-        }
-        this.modzuozhi_pendingChunks.clear();
-        this.modzuozhi_chunkBarrier.await();
-        this.modzuozhi_chunkBarrier.drain();
-        this.modzuozhi_chunkBarrier = null;
-        this.modzuozhi_chunkGate = null;
+        if (!this.modzuozhi_chunkParallel) return;
         this.modzuozhi_chunkParallel = false;
+        ChunkBatch batch = this.modzuozhi_pendingChunks;
+        if (batch.size() == 0) return;
+        var batchStats = dev.modzuozhi.core.dimthread.PerfStats.owner();
+        long batchStart = batchStats == null ? 0L : System.nanoTime();
+        try {
+            MinecraftServer server = this.level.getServer();
+            FineGrainScheduler.Barrier barrier = null;
+            try {
+                int groups = AdaptiveBatch.groups(batch.size(), 8, ShardGate.SHARDS);
+                if (groups == 1) {
+                    for (int i = 0; i < batch.size(); i++) {
+                        ChunkBatch.Entry entry = batch.get(i);
+                        this.level.tickChunk(entry.chunk, entry.speed);
+                    }
+                    return;
+                }
+                ChunkLock locks = ChunkLock.of(this.level);
+                barrier = FineGrainScheduler.beginBarrier(this.level.dimension());
+                if (EntityTickParallel.isSharded()) {
+                    ShardGate gate = ShardGate.chunkGate(this.level.dimension());
+                    groups = barrier.plan(gate, batch.size(), groups);
+                    batch.split(groups);
+                    for (int i = 0; i < groups; i++) {
+                        List<ChunkBatch.Entry> part = batch.part(i);
+                        if (part == null || part.isEmpty()) continue;
+                        if (!gate.tryAcquire(i)) throw new IllegalStateException("Chunk shard still active");
+                        barrier.submitShard(server, gate, i, () -> modzuozhi_tickChunkShard(part, locks));
+                    }
+                } else {
+                    for (int i = 0; i < batch.size(); i++) {
+                        ChunkBatch.Entry entry = batch.get(i);
+                        barrier.submit(locks, () -> ((IChunkEnvTick) this.level).modzuozhi_tickChunk(
+                                entry.chunk, entry.speed, ChunkBatch.random()), entry.chunk.getPos().toLong());
+                    }
+                }
+            } finally {
+                if (barrier != null) {
+                    barrier.await();
+                    barrier.drain();
+                }
+                batch.clear();
+            }
+        } finally {
+            if (batchStats != null) batchStats.envBatchNs.add(System.nanoTime() - batchStart);
+        }
     }
 
-    /**
-     * 分片内逐个区块做环境 tick：保持原逐区块提交的区块锁语义（防止与 TE / 实体阶段
-     * 并发访问同一区块），每个区块独立线程本地随机源，单区块异常隔离。
-     */
     @Unique
-    private void modzuozhi_tickChunkShard(List<Object[]> list) {
-        long t0 = System.nanoTime();
-        for (Object[] entry : list) {
-            ServerLevel level = (ServerLevel) entry[0];
-            LevelChunk chunk = (LevelChunk) entry[1];
-            int randomTickSpeed = (Integer) entry[2];
-            try (AutoCloseable lock = ChunkLock.lock(chunk.getPos().getWorldPosition())) {
-                ((IChunkEnvTick) level).modzuozhi_tickChunk(chunk, randomTickSpeed, RandomSource.create());
+    private void modzuozhi_tickChunkShard(List<ChunkBatch.Entry> list, ChunkLock locks) {
+        long start = System.nanoTime();
+        RandomSource random = ChunkBatch.random();
+        for (ChunkBatch.Entry entry : list) {
+            try {
+                var lock = locks.acquire(entry.chunk.getPos().toLong());
+                try {
+                    ((IChunkEnvTick) this.level).modzuozhi_tickChunk(entry.chunk, entry.speed, random);
+                } finally {
+                    lock.unlock();
+                }
             } catch (Throwable t) {
                 ModZuozhi.LOGGER.error("[ChunkEnv] 分片子任务异常", t);
                 FaultGuard.onSubTaskFailure();
             }
         }
-        // 观测型掉拍：本片负载没能在单 tick 预算内处理完（慢片），累计一次。
-        if (System.nanoTime() - t0 > ShardGate.TICK_BUDGET_NS) {
-            ShardGate.bumpChunkMissed();
-        }
+        if (System.nanoTime() - start > ShardGate.TICK_BUDGET_NS) ShardGate.bumpChunkMissed();
     }
 }

@@ -12,8 +12,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 阶段 A（步骤 0）：自适应区块预取。
@@ -37,7 +35,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ChunkPrefetcher {
 
     /** 预取总开关（与 {@link ModZuozhi#isEnabled()} 叠加，一键回退）。 */
-    public static volatile boolean ENABLED = true;
+    public static volatile boolean ENABLED = Boolean.getBoolean("dimensionalripper.prefetch");
 
     private static final Logger LOGGER = LogUtils.getLogger();
 
@@ -57,38 +55,26 @@ public final class ChunkPrefetcher {
     private static final TicketType<Unit> PREFETCH_TICKET =
             TicketType.create("dimensionalripper_prefetch", (a, b) -> 0, PREFETCH_TIMEOUT_TICKS);
 
-    /** 每玩家轻量状态（上次位置 / 上次所在 chunk / 上次重算游戏刻）。 */
-    private static final ConcurrentHashMap<UUID, State> STATES = new ConcurrentHashMap<>();
-
-    /** 状态表容量兜底，超出即整体清空（丢失仅损失一次方向估计，无害）。 */
-    private static final int STATE_CAPACITY = 512;
-
+    // 随 ServerPlayer 实例回收，避免超过 512 人时反复清空全服状态。
     private ChunkPrefetcher() {
     }
 
     /** 每次玩家 tick 调用一次（主线程）。 */
-    public static void onPlayerTick(ServerPlayer player) {
+    public static void onPlayerTick(ServerPlayer player, State state) {
         if (!ModZuozhi.isEnabled() || !ENABLED) {
             return;
         }
         try {
-            tick(player);
+            tick(player, state);
         } catch (Throwable t) {
             // 预取是纯增益：任何异常都不应影响玩家 tick 或服务器稳定性
         }
     }
 
-    private static void tick(ServerPlayer player) {
+    private static void tick(ServerPlayer player, State state) {
         ServerLevel level = player.serverLevel();
         ServerChunkCache source = level.getChunkSource();
 
-        State state = STATES.computeIfAbsent(player.getUUID(), u -> new State());
-        if (STATES.size() > STATE_CAPACITY) {
-            STATES.clear();
-        }
-
-        // 首次记录位置快照，或在跨维度（传送门/传送命令）后重置：不同维度的坐标/区块不可比较，
-        // 否则会把旧维度坐标当成位移，算出错误方向并朝无关区域疯狂投预取 ticket。
         ResourceKey<Level> dimension = level.dimension();
         if (!state.initialized || !dimension.equals(state.lastDimension)) {
             state.init(player, level);
@@ -127,14 +113,18 @@ public final class ChunkPrefetcher {
         // 自身 ticket 加载到 FULL（hasChunk 恒真、下不出去票），窗口内已 FULL 的跳过即可。
         // 固定窗口（不再向前扫描）是为了把预取前沿钉死在 view+PREFETCH_DEPTH，避免生成速度过快时
         // 前沿被自己持续向前推进到十几二十格外，导致无谓的算力浪费。
+        LevelTickLoop loop = DimThreadCore.MANAGER.scheduledOwner(level);
+        if (loop == null) return;
         int viewDist = level.getServer().getPlayerList().getViewDistance();
         int simDist = level.getServer().getPlayerList().getSimulationDistance();
         int from = viewDist + 1;
         int to = viewDist + PREFETCH_DEPTH;
         int prefetched = 0;
         for (int k = from; k <= to; k++) {
+            if (!loop.reserveExtraTicket()) break;
             if (prefetch(source, chunk.x + dirX * k, chunk.z + dirZ * k)) {
                 prefetched++;
+                loop.issuedExtraTicket();
             }
         }
         if (LOGGER.isDebugEnabled() && (state.firstLog || gameTime - state.lastLogGameTime >= 20)) {
@@ -155,7 +145,7 @@ public final class ChunkPrefetcher {
         return true;
     }
 
-    private static final class State {
+    public static final class State {
         boolean initialized;
         /** 上次记录时玩家所在维度；维度变化（跨维度传送）时重置位置快照，避免跨维度比较坐标。 */
         ResourceKey<Level> lastDimension;

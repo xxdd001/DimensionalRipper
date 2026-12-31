@@ -12,8 +12,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+
 
 /**
  * 末地传送门平台重建的线程收敛。
@@ -29,8 +28,6 @@ import java.util.concurrent.ConcurrentHashMap;
 @Mixin(EndPlatformFeature.class)
 public abstract class EndPlatformFeatureMixin {
 
-    @Unique
-    private static final Set<String> modzuozhi_pendingPlatforms = ConcurrentHashMap.newKeySet();
 
     @Unique
     private static final ThreadLocal<Boolean> modzuozhi_executing = new ThreadLocal<>();
@@ -53,10 +50,9 @@ public abstract class EndPlatformFeatureMixin {
             return;
         }
 
-        String key = serverLevel.dimension().location() + "@" + pos.asLong();
-        if (modzuozhi_pendingPlatforms.add(key)) {
-            DimThreadCore.MANAGER.getLoop(serverLevel).execute(() -> {
-                modzuozhi_pendingPlatforms.remove(key);
+        var loop = DimThreadCore.MANAGER.getLoop(serverLevel);
+        if (loop != null) {
+            loop.queuePlatform(pos.asLong(), () -> {
                 modzuozhi_executing.set(Boolean.TRUE);
                 try {
                     EndPlatformFeature.createEndPlatform(serverLevel, pos, true);

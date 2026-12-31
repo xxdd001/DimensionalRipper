@@ -93,7 +93,7 @@ public abstract class ServerLevelChunkTickMixin implements IChunkEnvTick {
                     int sectionY = chunk.getSectionYFromSectionIndex(idx);
                     int baseY = SectionPos.sectionToBlockCoord(sectionY);
                     for (int l = 0; l < randomTickSpeed; l++) {
-                        BlockPos pos = randomPos(minX, baseY, minZ, 15, random);
+                        BlockPos pos = dev.modzuozhi.core.dimthread.ChunkBatch.sample(minX, baseY, minZ, random);
                         BlockState state = section.getBlockState(pos.getX() - minX, pos.getY() - baseY, pos.getZ() - minZ);
                         if (state.isRandomlyTicking()) {
                             state.randomTick(level, pos, random);
@@ -108,7 +108,7 @@ public abstract class ServerLevelChunkTickMixin implements IChunkEnvTick {
         }
     }
 
-    /** 等价于原版 {@code ServerLevel.getBlockRandomPos}，但使用传入的随机源。 */
+    /** 雷电与降水仅抽取水平位置。 */
     @Unique
     private static BlockPos randomPos(int x, int y, int z, int mask, RandomSource random) {
         return new BlockPos(x + random.nextInt(mask + 1), y, z + random.nextInt(mask + 1));

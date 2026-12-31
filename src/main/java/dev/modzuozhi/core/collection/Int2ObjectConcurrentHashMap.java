@@ -4,9 +4,11 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.AbstractObjectCollection;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
-import it.unimi.dsi.fastutil.objects.ObjectIterators;
+
 
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicReference;
+import dev.modzuozhi.core.dimthread.PerfStats;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -26,6 +28,60 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
 
     /** 实际存储：并发哈希表。 */
     private final Map<Integer, V> backing = new ConcurrentHashMap<>();
+
+    // Only the ChunkMap.move hook requests a snapshot. Other callers keep a live view.
+    private static final Object WARM = new Object();
+    private transient AtomicReference<Object> scan = new AtomicReference<>();
+    private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        scan = new AtomicReference<>();
+    }
+    private void changed() {
+        if (scan.get() != null) scan.set(null);
+    }
+
+    public boolean ownsView(Object live) {
+        return live instanceof ValuesView<?> view && view.owner == this;
+    }
+
+    @SuppressWarnings("unchecked")
+    public ObjectCollection<V> trackingSnapshot(PerfStats.Stages stats) {
+        Object state = scan.get();
+        if (state instanceof Snapshot<?> snapshot) {
+            if (stats != null) stats.cached.increment();
+            return (ObjectCollection<V>) snapshot;
+        }
+        if (state == null) {
+            if (backing.size() >= 64) scan.compareAndSet(null, WARM);
+            return null;
+        }
+        if (state != WARM) return null;
+        Object token = new Object();
+        if (!scan.compareAndSet(WARM, token)) return null;
+        try {
+            Snapshot<V> view = new Snapshot<>(backing.values().toArray());
+            // Any concurrent writer revokes this build, even if the map size is unchanged.
+            return scan.compareAndSet(token, view) ? view : null;
+        } finally {
+            scan.compareAndSet(token, null);
+        }
+    }
+
+    private static final class Snapshot<V> extends AbstractObjectCollection<V> {
+        private final Object[] data;
+        Snapshot(Object[] data) { this.data = data; }
+        @Override public int size() { return data.length; }
+        @Override public ObjectIterator<V> iterator() {
+            return new ObjectIterator<V>() {
+                int index;
+                public boolean hasNext() { return index < data.length; }
+                @SuppressWarnings("unchecked") public V next() {
+                    if (!hasNext()) throw new java.util.NoSuchElementException();
+                    return (V)data[index++];
+                }
+            };
+        }
+    }
 
     @Override
     public V get(int key) {
@@ -50,22 +106,30 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
 
     @Override
     public V put(int key, V value) {
-        return backing.put(key, value);
+        V previous = backing.put(key, value);
+        changed();
+        return previous;
     }
 
     @Override
     public V put(Integer key, V value) {
-        return backing.put(key, value);
+        V previous = backing.put(key, value);
+        changed();
+        return previous;
     }
 
     @Override
     public V remove(int key) {
-        return backing.remove(key);
+        V previous = backing.remove(key);
+        if (previous != null) changed();
+        return previous;
     }
 
     @Override
     public V remove(Object key) {
-        return backing.remove(key);
+        V previous = backing.remove(key);
+        if (previous != null) changed();
+        return previous;
     }
 
     @Override
@@ -81,11 +145,12 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
     @Override
     public void clear() {
         backing.clear();
+        changed();
     }
 
     @Override
     public ObjectCollection<V> values() {
-        return new ValuesView(backing.values());
+        return new ValuesView<>(backing.values(), this);
     }
 
     /** {@link ConcurrentHashMap#values()} 的弱一致视图（迭代安全）。 */
@@ -94,13 +159,20 @@ public final class Int2ObjectConcurrentHashMap<V> extends Int2ObjectOpenHashMap<
 
         private final Collection<V> backing;
 
-        ValuesView(Collection<V> backing) {
+        private final Int2ObjectConcurrentHashMap<V> owner;
+        ValuesView(Collection<V> backing, Int2ObjectConcurrentHashMap<V> owner) {
+            this.owner = owner;
             this.backing = backing;
         }
 
         @Override
         public ObjectIterator<V> iterator() {
-            return ObjectIterators.asObjectIterator(backing.iterator());
+            var source = backing.iterator();
+            return new ObjectIterator<V>() {
+                public boolean hasNext() { return source.hasNext(); }
+                public V next() { return source.next(); }
+                public void remove() { source.remove(); owner.changed(); }
+            };
         }
 
         @Override

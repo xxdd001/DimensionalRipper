@@ -13,15 +13,14 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.neoforged.neoforge.event.EventHooks;
 import org.slf4j.Logger;
 
-import java.util.Iterator;
+import java.util.function.BooleanSupplier;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 
 /**
  * 维度独立 tick 循环（借鉴 Chlorophyll 的 {LevelTickLoop 思路，用我们自己的
@@ -40,20 +39,35 @@ import java.util.concurrent.locks.LockSupport;
  * 全局部分（命令函数、全局连接监听、playerList 延迟广播、自动保存）仍留在主线程，
  * 见 {@code MinecraftServerDimMixin} 的后续改造。
  */
-public final class LevelTickLoop implements Runnable, java.util.concurrent.Executor {
+public final class LevelTickLoop implements java.util.concurrent.Executor {
     private static final Logger LOGGER = LogUtils.getLogger();
 
     private final ServerLevel level;
+    private final String workerName;
+    // Keep the scheduled ticket unique. Only the body after the epoch check is reusable.
+    private final Runnable tickBody = () -> processSlice(true);
+    private final Runnable maintenanceBody = () -> processSlice(false);
     private final ScheduledThreadPoolExecutor masterPool;
 
     /** 当前维度的玩家连接集合（玩家登录/断开时增删，见连接路由改造）。 */
-    private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
+    private record Binding(Connection connection, ServerManager.ConnectionRoute route) {}
+    // Membership changes invalidate one snapshot. Route ownership is still checked under gate.
+    private final java.util.HashMap<Connection, Binding> connections = new java.util.HashMap<>();
+    private volatile Binding[] bindings;
+    private Binding[] snapshot() {
+        Binding[] cached = bindings;
+        if (cached != null) return cached;
+        synchronized (scheduleLock) {
+            if (bindings == null) bindings = connections.values().toArray(Binding[]::new);
+            return bindings;
+        }
+    }
 
     /** 从主线程/跨线程投递回本 loop 执行的任务队列。 */
     private final Queue<Runnable> taskScope = new ConcurrentLinkedQueue<>();
 
     /** 本 loop 正在调度中的下一次 tick 任务。 */
-    private volatile Future<?> currentTickTask;
+    private volatile ScheduledFuture<?> currentTickTask;
     /** 是否还在运行（false 表示已申请停止）。 */
     private volatile boolean running = true;
     /** 是否已启动过自排程（防止重复 schedule 出多个并列循环）。 */
@@ -82,6 +96,7 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
 
     public LevelTickLoop(ServerLevel level, ScheduledThreadPoolExecutor masterPool) {
         this.level = level;
+        this.workerName = DimThreadCore.workerName(level.dimension().location().getPath());
         this.masterPool = masterPool;
     }
 
@@ -90,7 +105,7 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
     }
 
     public boolean isTicking() {
-        return this.ticking;
+        return this.ticking || ChunkDriver.busy(this.level);
     }
 
     public boolean isRunning() {
@@ -106,15 +121,17 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
     public void kill() {
         synchronized (this.scheduleLock) {
             this.running = false;
-            Future<?> task = this.currentTickTask;
+            ScheduledFuture<?> task = this.currentTickTask;
             if (task != null && !task.isCancelled()) {
-                task.cancel(true);
+                task.cancel(false);
             }
             if (!this.inRun) {
                 // 尚未开始的任务被取消后不会再进入 run()，必须在这里清空引用
                 this.currentTickTask = null;
             }
         }
+        progress.close();
+        ChunkDriver.deactivate(this.level);
     }
 
     /**
@@ -134,11 +151,9 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
     /** 在已持有 {@link #scheduleLock} 的前提下提交下一拍（delayNanos &lt;= 0 表示立即执行）。 */
     private void scheduleLocked(long delayNanos) {
         try {
-            if (delayNanos <= 0L) {
-                this.currentTickTask = this.masterPool.submit(this);
-            } else {
-                this.currentTickTask = this.masterPool.schedule(this, delayNanos, TimeUnit.NANOSECONDS);
-            }
+            long ticket = ++epoch;
+            this.currentTickTask = masterPool.schedule(() -> runSlice(ticket),
+                    Math.max(0L, delayNanos), TimeUnit.NANOSECONDS);
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
             // masterPool 已被关闭（停机/降级/重启用）：放弃排程，run 内的 running 检查兜底
             this.currentTickTask = null;
@@ -152,6 +167,9 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                 return;
             }
             this.scheduled = true;
+
+            if (!this.running) return;
+            ChunkDriver.activate(this.level);
         }
         this.schedule();
     }
@@ -175,7 +193,10 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                 return false;
             }
             this.paused = true;
-            Future<?> task = this.currentTickTask;
+            this.rebaseDeadline = true;
+            this.maintenanceTurn = false;
+            epoch++;
+            ScheduledFuture<?> task = this.currentTickTask;
             if (task != null && !task.isCancelled()) {
                 task.cancel(false);
             }
@@ -183,8 +204,9 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                 // 待执行任务被取消后不会再进入 run()，清空引用；正在执行的任务由 run 的 finally 收口
                 this.currentTickTask = null;
             }
-            return true;
         }
+        ChunkDriver.pause(this.level);
+        return true;
     }
 
     /** 恢复本维度循环：立即重排下一拍（若当前仍有 run 在执行，则由其 finally 续排，不重复提交）。 */
@@ -194,86 +216,378 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                 return;
             }
             this.paused = false;
-            if (this.running && !this.inRun && this.currentTickTask == null) {
+            if (this.running && this.scheduled && !this.inRun && this.currentTickTask == null) {
+                scheduleLocked(0L);
+            }
+        }
+        ChunkDriver.resume(this.level);
+    }
+
+    private Runnable onIdle;
+    private final Set<Long> pendingPlatforms = ConcurrentHashMap.newKeySet();
+
+    void whenIdle(Runnable cleanup) {
+        synchronized (scheduleLock) {
+            if (inRun) {
+                onIdle = cleanup;
+                return;
+            }
+        }
+        cleanup.run();
+    }
+
+    void releaseWorldReferences() {
+        synchronized (scheduleLock) { connections.clear(); bindings = null; }
+        sendWindow.release();
+        taskScope.clear();
+        pendingPlatforms.clear();
+    }
+
+    public void queuePlatform(long key, Runnable task) {
+        if (pendingPlatforms.add(key) && !tryExecute(() -> {
+            pendingPlatforms.remove(key);
+            task.run();
+        })) pendingPlatforms.remove(key);
+    }
+
+    public void addConnection(Connection connection) { tryAddConnection(connection, DimThreadCore.MANAGER.getOrCreateConnectionRoute(connection)); }
+
+    boolean tryAddConnection(Connection connection, ServerManager.ConnectionRoute route) {
+        synchronized (scheduleLock) {
+            if (!running) return false;
+            connections.put(connection, new Binding(connection, route));
+            bindings = null;
+            wake();
+            return true;
+        }
+    }
+
+    public void removeConnection(Connection connection) {
+        synchronized (scheduleLock) {
+            if (connections.remove(connection) != null) bindings = null;
+        }
+    }
+
+    private void discard(Binding entry) {
+        synchronized (scheduleLock) {
+            if (connections.get(entry.connection) == entry) {
+                connections.remove(entry.connection);
+                bindings = null;
+            }
+        }
+    }
+
+    @Override
+    public void execute(java.lang.Runnable command) {
+        if (!tryExecute(command)) throw new java.util.concurrent.RejectedExecutionException("World loop stopped");
+    }
+
+    boolean tryExecute(Runnable command) {
+        synchronized (scheduleLock) {
+            if (!running) return false;
+            taskScope.offer(command);
+            wake();
+            return true;
+        }
+    }
+
+    /** Coalesce wakeups. Only bring maintenance forward, never the world tick deadline. */
+    public void wake() {
+        synchronized (scheduleLock) {
+            if (!scheduled || paused || !running) return;
+            if (inRun) {
+                wakeRequested = true;
+                return;
+            }
+            if (currentTickTask == null) return;
+            if (currentTickTask.getDelay(TimeUnit.NANOSECONDS) > 500_000L && currentTickTask.cancel(false)) {
                 scheduleLocked(0L);
             }
         }
     }
 
-    public void addConnection(Connection connection) {
-        this.connections.add(connection);
+    private boolean wakeRequested;
+    private boolean chunkBacklog;
+    private boolean didWork;
+    private final TerrainPacing pacing=new TerrainPacing();
+    /** 下一拍是否强制作为纯维护拍执行（只推进区块/玩家包，不推进世界时间）。 */
+    private boolean maintenanceTurn;
+
+    // 只改变两拍之间的维护轮询间隔。持续空闲时退避，维度 deadline 仍然优先。
+    long maintenanceDelay(boolean pending, boolean interactive, boolean worked) {
+        long delay=pacing.delay(pending,interactive,worked);
+        if(delay>2_000_000L){
+            PerfStats p=PerfStats.current();
+            if(p!=null)p.idle.increment();
+        }
+        return delay;
+    }
+    private long epoch;
+    private long deadline;
+    private static final boolean LEGACY_TIME = Boolean.getBoolean("dimensionalripper.unlimitedTime");
+    private final BooleanSupplier hasTime = () -> LEGACY_TIME || deadline - System.nanoTime() > 0;
+    private PerfStats.Stages stages;
+    private boolean packetBacklog;
+    final ProgressLane progress=new ProgressLane();
+    private final ChunkPump interimPump=new ChunkPump();
+    private long servicedAt;
+    private final BooleanSupplier packetYield=this::progressDue;
+    private final BooleanSupplier interimPoll=()->chunkQueuePoll();
+    private boolean chunkQueuePoll(){return level.getChunkSource().pollTask();}
+    private final BooleanSupplier stillActive=()->running && !paused;
+    private ChunkPump.Queue chunkQueue(){
+        Object map=level.getChunkSource().chunkMap;
+        return map instanceof ChunkPump.Source owner && owner.modzuozhi$processor() instanceof ChunkPump.Queue q?q:null;
     }
 
-    public void removeConnection(Connection connection) {
-        this.connections.remove(connection);
+    // Only inspect demand here. A packet handler may still own its view snapshot.
+    private boolean progressDue(){
+        if(!ProgressLane.ENABLED || !running || paused)return false;
+        long now=System.nanoTime();
+        if(servicedAt!=0 && now-servicedAt<5_000_000L)return false;
+        if(!progress.pending()){
+            if(!progress.allowProbe(now,servicedAt))return false;
+            ChunkPump.Queue queue=chunkQueue();
+            if(queue==null || !queue.modzuozhi$queued())return false;
+            progress.requestPump();
+        }
+        return progress.due(now);
     }
 
-    @Override
-    public void execute(java.lang.Runnable command) {
-        this.taskScope.offer(command);
-    }
-
-    @Override
-    public void run() {
-        synchronized (this.scheduleLock) {
-            // 暂停/停止期间若仍有取消失败/竞态残留的任务被执行，直接放弃本拍（不进入维度 tick，不续排）
-            if (this.paused || !this.running) {
-                this.currentTickTask = null;
-                return;
+    /** Called with no active packet, route gate, world tick or entity barrier. */
+    private void terrainCheckpoint(boolean allowSend){
+        if(!progressDue() || PlayerPacketQueue.isExecuting() || DistanceManagerLock.held()
+                || DimThreadCore.MANAGER.scheduledOwner(level)!=this || !DimThreadCore.MANAGER.isActive(level.getServer()) || !FaultGuard.allows(level.dimension()))return;
+        if(!allowSend && !progress.fullPending() && progress.sendPending())return;
+        long start=System.nanoTime();
+        long budget=progress.begin(start);
+        if(budget<=0)return;
+        long cpu=stages==null?-1:MaintenanceCpu.time();
+        long until=start+budget;
+        int early=0,steps=0,rounds=0;
+        try{
+            progress.serviced();
+            boolean send=allowSend && ChunkMaintenance.ENABLED && progress.sendPending() && sendWindow.due(start);
+            long pumpUntil=send?start+budget*2/3:until;
+            boolean needPump=progress.fullPending() || !send;
+            if(ProgressLane.PRIORITY && progress.fullPending()){
+                early=progress.runReady(start+(pumpUntil-start)/2,stillActive);
             }
-            this.inRun = true;
-            this.ticking = true;
+            var queue=chunkQueue();
+            interimPump.begin();
+            BooleanSupplier normal=interimPoll;
+            while(needPump && steps<64 && running && !paused && System.nanoTime()-pumpUntil<0){
+                if(!interimPump.step(queue,normal))break;
+                steps++;
+            }
+            if(send && running && !paused && System.nanoTime()-until<0){
+                sendMaintenance(until);
+                rounds++;
+            }
+            didWork|=early+steps>0;
+        }finally{
+            long end=System.nanoTime();
+            progress.end(end,early>0 || steps>0 || rounds>0);
+            servicedAt=end;
+            if(stages!=null){
+                if(cpu>=0){
+                    long used=MaintenanceCpu.time();
+                    if(used>=cpu){stages.cpuSamples.increment();stages.maintenanceCpuNs.add(used-cpu);}
+                }
+                stages.checkpoints.increment();
+                stages.earlyFull.add(early);
+                stages.earlyPumps.add(steps);
+                stages.earlySends.add(rounds);
+                stages.progressNs.add(end-start);
+                stages.maintenanceNs.add(end-start);
+            }
         }
-        DimThreadCore.attach(Thread.currentThread(), this.level);
+    }
 
-        MinecraftServer server = this.level.getServer();
-        long nspt = server.tickRateManager().nanosecondsPerTick();
-        if (server.tickRateManager().isSprinting()) {
-            nspt = 0L;
+    private void packets() {
+        PlayerPacketQueue q = ((IPlayerPacketQueue) level).modzuozhi$playerPacketQueue();
+        long start = stages == null ? 0 : System.nanoTime();
+        int count=0;
+        long excluded=0;
+        do {
+            int drained=q.drainBatch(4096-count,ProgressLane.ENABLED?packetYield:null);
+            count+=drained;
+            if(drained==0 || count>=4096 || q.isEmpty() || paused || !running)break;
+            long before=stages==null?0:System.nanoTime();
+            terrainCheckpoint(true);
+            if(stages!=null){
+                excluded+=System.nanoTime()-before;
+                stages.packetCuts.increment();
+            }
+        }while(count<4096);
+        packetBacklog = !q.isEmpty();
+        if (stages != null && count > 0) {
+            stages.packetNs.add(System.nanoTime() - start - excluded);
+            stages.packets.add(count);
+            if (packetBacklog) stages.backlogs.increment();
         }
+    }
 
-        long tickStart = System.nanoTime();
-        long deadline = tickStart + nspt;
+    private int extraTickets;
+    private boolean overBudget;
+    boolean reserveExtraTicket() {
+        if (overBudget || extraTickets >= 32 || deadline - System.nanoTime() <= 0) return false;
+        extraTickets++;
+        return true;
+    }
+    void issuedExtraTicket() { if (stages != null) stages.tickets.increment(); }
+    private boolean started;
+    private long workNanos;
+    private long lastStart;
+    private int dimFailures;
+    private int fineFailures;
+    private long generation;
+
+    /** 上一拍使用的 tick 周期（纳秒），用于检测 /tick rate 或冲刺状态变化并重新对齐节拍。 */
+    private long lastTickPeriod = -1L;
+    /** 暂停/恢复后要求下一拍从当前时间重新对齐 deadline，避免按暂停时长补 tick。 */
+    private volatile boolean rebaseDeadline = true;
+    /** 落后超过该阈值时放弃追帧、直接对齐当前时间，避免长时间卡顿后瞬间补大量 tick。 */
+    private static final long MAX_CATCHUP_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /**
+     * 区块维护每拍固定预算（纳秒）。原逻辑在 tick 超支时会把预算压到 200µs，
+     * 导致低 TPS 下区块生成/加载被 tick 频率拖慢；固定预算让地形维护不再随 TPS 缩水。
+     */
+    private static final long CHUNK_MAINTENANCE_NS = Math.max(500_000L, Math.min(8_000_000L,
+            Long.getLong("dimensionalripper.chunkMaintenanceNanos", 2_000_000L)));
+    /** 低 TPS 落后且区块/玩家包仍有积压时，在两次世界 tick 之间插入一次纯维护拍。 */
+    private static final boolean DECOUPLE_TERRAIN = !Boolean.getBoolean("dimensionalripper.disableTerrainDecouple");
+
+    // A maintenance slice may pump chunks and packets, never advance world time early.
+    private void runSlice(long ticket) {
+        synchronized (scheduleLock) {
+            if (ticket != epoch || paused || !running || inRun) return;
+            wakeRequested = false;
+            inRun = ticking = true;
+        }
+        chunkBacklog = false;
+        didWork = false;
+        long start = System.nanoTime();
+        boolean tick = !started || start >= deadline;
+        if (!tick) {
+            // 正常维护拍（尚未到下一 tick 时间）：本拍已经推进维护，不需要再强制插入
+            maintenanceTurn = false;
+        } else if (DECOUPLE_TERRAIN && started && maintenanceTurn) {
+            // 上一拍世界 tick 超支且区块/玩家包有积压：本拍改为纯维护拍，让地形管线继续推进
+            tick = false;
+            maintenanceTurn = false;
+        }
         try {
-            DimThreadCore.swapThreadsAndRun(() -> {
-                // 投递回本维度的任务在本维度 worker 上下文内执行（线程伪装生效，可安全访问本维度区块）。
-                this.processPendingTasks();
-                long workStart = System.nanoTime();
-                this.internalTick();
-                long idleNanos = this.drainChunkTasks(deadline);
-                // 统计整个维度 loop 的实际工作时间（tick + 连接/区块发送 + 玩家包队列 + 区块任务排空），
-                // 并扣除 drainChunkTasks 中主动等到 tick 截止线的空闲等待（parkNanos），避免空闲维度
-                // 因“等到 50ms 预算结束”被统计成 19.7 TPS。不能只统计 internalTick：drainChunkTasks
-                // 中的玩家移动包处理（handleMovePlayer/实体追踪）与区块排空同样是真实负载，漏计会让
-                // 高负载下 TPS 虚高为 20。
-                TpsTracker.recordDimension(this.level.dimension(),
-                        System.nanoTime() - workStart - idleNanos);
-            }, this.level, this.level.getChunkSource());
-        } catch (Throwable t) {
-            ModZuozhi.LOGGER.error("[DimThread] 维度 {} tick 异常", this.level.dimension().location(), t);
-            FaultGuard.onDimTickFailure(t);
-        } finally {
-            synchronized (this.scheduleLock) {
-                this.inRun = false;
-                this.ticking = false;
-                if (this.running && !this.paused) {
-                    long remaining = Math.max(0L, deadline - System.nanoTime());
-                    // 在锁内直接续排，与 pause/resume/kill 互斥，保证不会产生第二条并行 tick 链
-                    scheduleLocked(remaining);
+            DimThreadCore.attachNamed(Thread.currentThread(), workerName);
+            if (generation != FaultGuard.generation()) {
+                generation = FaultGuard.generation();
+                dimFailures = fineFailures = 0;
+            }
+            if (tick) {
+                overBudget = started && !rebaseDeadline && lastTickPeriod > 0 && workNanos >= lastTickPeriod;
+                progress.pressure(overBudget);
+                if (started) TpsTracker.recordDimension(level.dimension(), workNanos, start - lastStart);
+                boolean firstTick = !started;
+                started = true;
+                lastStart = start;
+                workNanos = 0L;
+                var rate = level.getServer().tickRateManager();
+                long period = rate.isSprinting() ? 0L : rate.nanosecondsPerTick();
+                if (firstTick || rebaseDeadline || period != lastTickPeriod || period <= 0L
+                        || start - deadline > MAX_CATCHUP_NANOS) {
+                    // 首拍 / 暂停恢复 / tick 速率或冲刺状态变化 / 落后过多：以当前时间重新对齐
+                    deadline = start + period;
+                    rebaseDeadline = false;
                 } else {
-                    this.currentTickTask = null;
-                    if (!this.running) {
-                        ModZuozhi.LOGGER.info("[DimThread] 维度 {} 独立循环已停止", this.level.dimension().location());
-                    }
+                    // 固定节拍累加（同原版 nextTickTime）：本次唤醒晚到多少，下一次排程就自动补回，
+                    // 不再把每次调度延迟都累加进 tick 周期（维度 TPS 长期少 0.3 的根因）
+                    deadline += period;
+                }
+                lastTickPeriod = period;
+            }
+            PerfStats perf = PerfStats.current();
+            stages = perf == null ? null : perf.stages(level.dimension());
+            if (tick) {
+                extraTickets = 0;
+                if (stages != null) stages.ticks.increment();
+            }
+            if (stages != null) {
+                PerfStats.OWNER.set(stages);
+                if(!tick)stages.maintenanceSlices.increment();
+            }
+            DimThreadCore.runLevelSlice(tick ? tickBody : maintenanceBody, level, level.getChunkSource());
+            if (tick) dimFailures = 0;
+            if (DECOUPLE_TERRAIN && tick && running && !paused) {
+                // 世界 tick 已经落后于节拍，且区块维护/玩家包没排空：下一拍让位给一次纯维护拍
+                boolean behind = deadline - System.nanoTime() <= 0L;
+                if (behind && (chunkBacklog || packetBacklog)) {
+                    maintenanceTurn = true;
                 }
             }
+        } catch (Throwable t) {
+            ModZuozhi.LOGGER.error("[DimThread] 维度 {} 执行失败", level.dimension(), t);
+            if (++dimFailures == 3) FaultGuard.requestFallback(level.dimension() + " 连续执行失败");
+        } finally {
+            if (stages != null) PerfStats.OWNER.remove();
+            boolean failed = FaultGuard.consumeFailedStage();
+            if (tick) {
+                fineFailures = failed ? fineFailures + 1 : 0;
+                if (fineFailures == 5) FaultGuard.disableFine(level.dimension());
+            }
+            long now = System.nanoTime();
+            workNanos += now - start;
+            if (stages != null) {
+                stages.workNs.add(now - start);
+                if(!tick)stages.betweenNs.add(now-start);
+            }
+            stages = null;
+            Runnable cleanup;
+            synchronized (scheduleLock) {
+                cleanup = onIdle;
+                onIdle = null;
+                inRun = ticking = false;
+                currentTickTask = null;
+                if (running && !paused) {
+                    boolean pending = packetBacklog || chunkBacklog || !taskScope.isEmpty() || wakeRequested;
+                    long poll = maintenanceDelay(pending,
+                            !connections.isEmpty(), didWork || progress.fullPending() || progress.sendPending()
+                            || pacing.retry() || DimThreadCore.MANAGER.isMainThreadChunkWait());
+                    scheduleLocked(Math.min(deadline - System.nanoTime(), poll));
+                }
+            }
+            if (cleanup != null) cleanup.run();
         }
     }
 
-    /** 执行由 {@link #execute} 投递回来的主线程任务。 */
+    private void processSlice(boolean tick) {
+        processPendingTasks();
+        if (running && !paused && tick) {
+            terrainCheckpoint(true);
+            if(running && !paused)internalTick();
+        }
+        if (!running || paused) return;
+        // Keep the timer for unsignalled mailbox work. Never skip packet handling or a world tick.
+        if (!tick && canOmitEmptyPump(System.nanoTime())) {
+            if(stages!=null)stages.omittedPumps.increment();
+            packets();
+            return;
+        }
+        drainChunkTasks(deadline);
+    }
+
+    private boolean canOmitEmptyPump(long now) {
+        if(!pacing.canCoalesce(now) || !DECOUPLE_TERRAIN || !ProgressLane.ENABLED ||
+                overBudget || now>=deadline || didWork || packetBacklog || progress.pending() ||
+                sendWindow.hasNext() || DimThreadCore.MANAGER.isMainThreadChunkWait())return false;
+        ChunkPump.Queue queue=chunkQueue();
+        return queue!=null && !queue.modzuozhi$queued() && ChunkDriver.enabled(level)
+                && TerrainScheduler.enabled(level) && !TerrainScheduler.hasOutstanding(level);
+    }
+
     private void processPendingTasks() {
         Runnable task;
-        while ((task = this.taskScope.poll()) != null) {
+        while (running && (task = this.taskScope.poll()) != null) {
+            didWork = true;
             try {
                 task.run();
             } catch (Throwable t) {
@@ -282,67 +596,146 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
         }
     }
 
-    /**
-     * 排空本维度区块源任务（距离更新 + 状态提升 + 生成调度 + 光照调度 + 队列）。
-     * <p>
-     * 原版主线程在 {@code waitUntilNextTick → pollTaskInternal → ServerChunkCache.pollTask} 期间会
-     * <b>连续</b>排空这些任务，是区块加载吞吐量的主要来源。切到维度 loop 后主线程那份被
-     * {@code ServerChunkCachePollMixin} 跳过，改由本 worker 独占；这里在本 tick 的剩余预算内等价地
-     * 连续排空，直到无更多任务或预算耗尽，避免地形加载掉速、卡在未加载区块。
-     */
-    private long drainChunkTasks(long deadline) {
-        ServerChunkCache chunkSource = this.level.getChunkSource();
+    private final SendWindow sendWindow = new SendWindow();
+
+    private final ChunkPump pump=new ChunkPump();
+    private void drainChunkTasks(long deadline) {
+        ServerChunkCache source = level.getChunkSource();
         long now = System.nanoTime();
-        // 低 TPS 时 internalTick 可能已超预算（deadline 已过），若直接退出会与区块加载形成「死亡螺旋」：
-        // 区块不加载 → 实体/光照等待区块 → tick 更慢 → 更没有预算排空区块。因此给一个最低保证窗口。
-        long effectiveDeadline = Math.max(deadline, now + 2_000_000L); // 最低 2ms
-        boolean overBudget = now >= deadline;
-        // 空闲轮询退避：无任务时从 0.1ms 指数退避到 1ms，有任务立即重置，降低空转唤醒开销。
-        long idleBackoff = 100_000L;
-        // 本拍在空闲等待（parkNanos）上花掉的时间，供 TPS 统计扣除。
-        long idleNanos = 0L;
-        while (this.running && System.nanoTime() < effectiveDeadline) {
-            if (chunkSource.pollTask()) {
-                idleBackoff = 100_000L;
-                continue; // 有就绪任务，继续排空
-            }
-            // 区块任务空档期补排空一次玩家包（移动/交互等非命令包），减轻其在高负载下的延迟。
-            ((IPlayerPacketQueue) this.level).modzuozhi$playerPacketQueue().drain();
-            if (overBudget) {
-                break; // 超预算窗口内不可忙等，避免继续占用 worker
-            }
-            // 正常预算内：区块生成是异步的，几毫秒内可能有后台任务完成回调；
-            // 空闲时逐步放大退避上限至 1ms，避免 0.1ms 高频空轮询，同时保证管线不被饿死。
-            long remaining = effectiveDeadline - System.nanoTime();
-            if (remaining <= 0L) {
-                break;
-            }
-            long parkStart = System.nanoTime();
-            LockSupport.parkNanos(Math.min(idleBackoff, remaining));
-            idleNanos += System.nanoTime() - parkStart;
-            idleBackoff = Math.min(idleBackoff << 1, 1_000_000L); // 上限 1ms
+        long budget = DECOUPLE_TERRAIN
+                ? CHUNK_MAINTENANCE_NS
+                : Math.min(2_000_000L, Math.max(200_000L, deadline - now));
+        long until = now + budget;
+        progress.serviced();
+        if(ProgressLane.PRIORITY && ProgressLane.ENABLED && progress.fullPending() && !DistanceManagerLock.held()
+                && FullChunkConversion.enabled(level) && DimThreadCore.MANAGER.scheduledOwner(level)==this){
+            int early=progress.runReady(now+Math.min(200_000L,budget/5),stillActive);
+            if(stages!=null)stages.earlyFull.add(early);
+            didWork|=early>0;
         }
-        return idleNanos;
+        chunkBacklog = false;
+        long pollUntil = DECOUPLE_TERRAIN ? now + Math.max(300_000L, budget / 2) : until;
+        pump.begin();
+        ChunkPump.Queue queue = DECOUPLE_TERRAIN && ChunkPump.BURST>1
+                && (Object)source.chunkMap instanceof ChunkPump.Source owner
+                && owner.modzuozhi$processor() instanceof ChunkPump.Queue q ? q : null;
+        BooleanSupplier normal=source::pollTask;
+        long cpu=stages==null?-1:MaintenanceCpu.time();
+        while (running && !paused && System.nanoTime() < pollUntil) {
+            chunkBacklog = pump.step(queue,normal);
+            if (!chunkBacklog) break;
+            didWork = true;
+        }
+        if(pump.full>0)pacing.polled(now);
+        if(stages!=null){
+            stages.pollNs.add(System.nanoTime()-now);
+            stages.polls.add(pump.full);
+            stages.fastTasks.add(pump.direct);
+            stages.emptyPolls.add(pump.empty);
+            stages.queueMiss.add(pump.misses);
+        }
+        if (DECOUPLE_TERRAIN && running && !paused && ChunkMaintenance.ENABLED) {
+            // 卸载/保存维护：独立预算，不再受世界 tick 的 hasTime 约束
+            long unloadStart = System.nanoTime();
+            if (unloadStart < until) {
+                long unloadUntil = Math.min(until, unloadStart + Math.max(200_000L, budget / 4));
+                boolean spare=TerrainPacing.COALESCE && !overBudget && deadline-unloadStart>2_000_000L;
+                if (ChunkMaintenance.processUnloads(level, spare, () -> System.nanoTime() < unloadUntil && running && !paused)) {
+                    long elapsed = System.nanoTime() - unloadStart;
+                    if (stages != null) {
+                        stages.unloadCalls.increment();
+                        stages.unloadNs.add(elapsed);
+                    }
+                }
+            }
+            // 区块发送维护：按连接推进 sendNextChunks，不再被低 TPS 的 tick 频率限制
+            long sendNow = System.nanoTime();
+            if (sendWindow.due(sendNow) && sendNow < until) {
+                if(!ProgressLane.ENABLED || pacing.shouldScan(sendNow,progress.sendPending(),sendWindow.hasNext())){
+                    sendMaintenance(until);
+                }else if(stages!=null)stages.skippedScans.increment();
+            }
+        }
+        if (stages != null) {
+            stages.maintenanceNs.add(System.nanoTime() - now);
+            if(cpu>=0){
+                long end=MaintenanceCpu.time();
+                if(end>=cpu){stages.cpuSamples.increment();stages.maintenanceCpuNs.add(end-cpu);}
+            }
+        }
+        servicedAt=System.nanoTime();
+        if (running && !paused) packets();
     }
 
-    /**
-     * 一"拍"的维度内部 tick：排空玩家包（命令）→ 挂起刷新 → 时间同步 → level.tick →
-     * 连接 tick（玩家 doTick）→ 区块发送 + 恢复刷新。注意：本阶段暂不把自动保存下沉到 loop，
-     * 仍由主线程全局保存，避免与 {@code MinecraftServerSaveMixin} 双保存。
-     */
-    private void internalTick() {
-        // 先排空玩家包队列（命令等），再进沉重的 level.tick：实体/AI 卡顿时命令仍能及时执行，
-        // 不会像原来那样被饿死到 level.tick 结束（RETURN）才处理。
-        ((IPlayerPacketQueue) this.level).modzuozhi$playerPacketQueue().drain();
+    /** 维护切片内按预算推进各连接的区块发送；只在维度线程执行，保证与世界 tick 串行。 */
+    private void sendMaintenance(long deadline) {
+        if (!running || paused) {
+            return;
+        }
+        long start = System.nanoTime();
+        boolean sent = false, retry=false;
+        if(stages!=null)stages.sendScans.increment();
+        Binding[] view=snapshot();
+        progress.beginSend();
+        sendWindow.begin(view,view.length);
+        while (sendWindow.hasNext()) {
+            if (!running || paused || System.nanoTime() >= deadline) break;
+            Binding binding=view[sendWindow.take(view.length)];
+            Connection connection = binding.connection;
+            ServerManager.ConnectionRoute route = binding.route;
+            if (!route.gate.tryLock()) {
+                retry=true;
+                continue;
+            }
+            try {
+                if (route.level != this.level || !connection.isConnected()) {
+                    continue;
+                }
+                if (!(connection.getPacketListener() instanceof ServerGamePacketListenerImpl handler)
+                        || handler.player.serverLevel()!=level) continue;
+                if (handler.chunkSender instanceof dev.modzuozhi.mixin.PlayerChunkSenderAccessor accessor
+                        && accessor.modzuozhi$pendingChunks().isEmpty()) {
+                    continue;
+                }
+                try {
+                    handler.suspendFlushing();
+                    handler.chunkSender.sendNextChunks(handler.player);
+                    sent = true;
+                    if(handler.chunkSender instanceof dev.modzuozhi.mixin.PlayerChunkSenderAccessor remaining
+                            && !remaining.modzuozhi$pendingChunks().isEmpty())retry=true;
+                } finally {
+                    handler.resumeFlushing();
+                }
+            } finally {
+                route.gate.unlock();
+            }
+        }
+        pacing.scanned(start,retry,sendWindow.hasNext());
+        sendWindow.finish(start,overBudget);
+        if(sendWindow.hasNext())progress.markSend();
+        if (sent) {
+            long elapsed = System.nanoTime() - start;
+            ChunkMaintenance.recordSend(elapsed);
+            if (stages != null) {
+                stages.sendMaintCalls.increment();
+                stages.sendMaintNs.add(elapsed);
+            }
+            if (elapsed > 50_000L) {
+                didWork = true;
+            }
+        }
+    }
 
+    private void internalTick() {
+        packets();
+        terrainCheckpoint(true);
+        if (!running || paused) return;
         MinecraftServer server = this.level.getServer();
         this.tickCount++;
 
-        for (Connection connection : this.connections) {
-            ServerManager.ConnectionRoute route = DimThreadCore.MANAGER.getConnectionRoute(connection);
-            if (route == null) {
-                continue;
-            }
+        for (Binding binding : snapshot()) {
+            Connection connection = binding.connection;
+            ServerManager.ConnectionRoute route = binding.route;
             // 主线程跨维度传送 / 命令传送会持 gate 并可能同步等待本维度区块 Future。
             // 这里绝不能阻塞等待 gate，否则本维度 loop 无法 tickConnections 之后的
             // drainChunkTasks，目标区块永远无法完成 → 主线程与维度 worker 互等死锁。
@@ -359,25 +752,34 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
             }
         }
 
-        if (this.tickCount % 20 == 0) {
-            ((dev.modzuozhi.mixin.MinecraftServerTimeSyncAccessor) server).modzuozhi$invokeSynchronizeTime(this.level);
-        }
-
-        EventHooks.fireLevelTickPre(this.level, () -> true);
         try {
-            this.level.tick(() -> true);
-        } catch (Throwable throwable) {
-            ModZuozhi.LOGGER.error("[DimThread] 维度 {} tick 抛异常", this.level.dimension().location(), throwable);
-        }
-        EventHooks.fireLevelTickPost(this.level, () -> true);
-
-        this.tickConnections();
-
-        for (Connection connection : this.connections) {
-            ServerManager.ConnectionRoute route = DimThreadCore.MANAGER.getConnectionRoute(connection);
-            if (route == null) {
-                continue;
+            if (this.tickCount % 20 == 0) {
+                ((dev.modzuozhi.mixin.MinecraftServerTimeSyncAccessor) server).modzuozhi$invokeSynchronizeTime(this.level);
             }
+            long start = stages == null ? 0 : System.nanoTime();
+            EventHooks.fireLevelTickPre(this.level, hasTime);
+            if (running) this.level.tick(hasTime);
+            EventHooks.fireLevelTickPost(this.level, hasTime);
+            if (stages != null) {
+                long now = System.nanoTime();
+                stages.worldNs.add(now - start);
+                start = now;
+            }
+            terrainCheckpoint(false);
+            if(stages!=null)start=System.nanoTime();
+            if (running) this.tickConnections();
+            if (stages != null) stages.connectionNs.add(System.nanoTime() - start);
+        } finally {
+            long start = stages == null ? 0 : System.nanoTime();
+            finishConnections();
+            if (stages != null) stages.sendNs.add(System.nanoTime() - start);
+        }
+    }
+
+    private void finishConnections() {
+        for (Binding binding : snapshot()) {
+            Connection connection = binding.connection;
+            ServerManager.ConnectionRoute route = binding.route;
             // 同上：主线程持 gate 期间跳过本连接，避免维度 worker 卡在 gate 上
             if (!route.gate.tryLock()) {
                 continue;
@@ -388,8 +790,11 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                     continue;
                 }
                 ServerGamePacketListenerImpl handler = (ServerGamePacketListenerImpl) connection.getPacketListener();
-                handler.chunkSender.sendNextChunks(handler.player);
-                handler.resumeFlushing();
+                try {
+                    if (running) handler.chunkSender.sendNextChunks(handler.player);
+                } finally {
+                    handler.resumeFlushing();
+                }
             } finally {
                 route.gate.unlock();
             }
@@ -398,14 +803,10 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
 
     /** tick 本维度玩家的连接（正是这里触发原版 {@code ServerPlayer.doTick()}）。 */
     private void tickConnections() {
-        Iterator<Connection> iterator = this.connections.iterator();
-        while (iterator.hasNext()) {
-            Connection connection = iterator.next();
-            ServerManager.ConnectionRoute route = DimThreadCore.MANAGER.getConnectionRoute(connection);
-            if (route == null) {
-                iterator.remove();
-                continue;
-            }
+        for (Binding binding : snapshot()) {
+            if (!running) break;
+            Connection connection = binding.connection;
+            ServerManager.ConnectionRoute route = binding.route;
             // 主线程可能正持有该连接的 gate 执行 changeDimension（内部同步等待本维度区块 Future）。
             // 若在此阻塞等 gate，本拍就无法进入 drainChunkTasks → 区块 Future 永不完成 → 死锁。
             // 抢锁失败仅跳过本连接这一拍（不 remove），让其它连接与区块系统继续推进；
@@ -416,7 +817,7 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
             try {
                 if (route.level != this.level) {
                     // 已迁移到其它维度 loop（旧迭代快照残留）：移出本 loop，绝不重复 tick
-                    iterator.remove();
+                    discard(binding);
                     continue;
                 }
                 if (connection.isConnected()) {
@@ -439,8 +840,8 @@ public final class LevelTickLoop implements Runnable, java.util.concurrent.Execu
                         connection.setReadOnly();
                     }
                 } else {
-                    iterator.remove();
-                    connection.handleDisconnection();
+                    discard(binding);
+                    // 只停止本维度的 tick。监听列表由服务器线程移除并触发断线回调。
                 }
             } finally {
                 route.gate.unlock();
